@@ -17,6 +17,9 @@ def get_db():
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA busy_timeout = 60000;")
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        conn.execute("PRAGMA mmap_size = 268435456;")
+        conn.execute("PRAGMA cache_size = -65536;")
         _thread_local.conn = conn
     return _thread_local.conn
 
@@ -74,6 +77,7 @@ def init_db():
         fast_hash TEXT,
         full_hash TEXT,
         pair_id TEXT, -- Groups RAW + XMP + JPG together
+        folder_norm TEXT, -- normalized parent folder path (lowercase, forward slash)
         status TEXT DEFAULT 'active' -- active, quarantined, deleted, transcoded
     );
 
@@ -85,6 +89,7 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_files_source_rel ON files(source_id, rel_path);
     CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
     CREATE INDEX IF NOT EXISTS idx_files_hash_size ON files(fast_hash, size_bytes);
+    CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_norm);
 
     CREATE TABLE IF NOT EXISTS media_meta (
         file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
@@ -174,8 +179,10 @@ def init_db():
 
     CREATE TABLE IF NOT EXISTS people (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
+        name TEXT,
         avatar_face_id INTEGER,
+        centroid BLOB, -- 128-d float32 running average normalized embedding
+        face_count INTEGER DEFAULT 0,
         is_hidden BOOLEAN DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -229,5 +236,21 @@ def init_db():
 
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_sources_volume_uuid ON sources(volume_uuid)")
 
+        # Column migration: folder_norm on files
+        cursor.execute("PRAGMA table_info(files)")
+        file_cols = [r["name"] for r in cursor.fetchall()]
+        if "folder_norm" not in file_cols:
+            cursor.execute("ALTER TABLE files ADD COLUMN folder_norm TEXT")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_norm)")
+
+        # Column migration: centroid and face_count on people
+        cursor.execute("PRAGMA table_info(people)")
+        people_cols = [r["name"] for r in cursor.fetchall()]
+        if "centroid" not in people_cols:
+            cursor.execute("ALTER TABLE people ADD COLUMN centroid BLOB")
+        if "face_count" not in people_cols:
+            cursor.execute("ALTER TABLE people ADD COLUMN face_count INTEGER DEFAULT 0")
+
+        cursor.execute("ANALYZE")
         conn.commit()
 

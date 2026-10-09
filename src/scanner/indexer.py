@@ -147,6 +147,7 @@ class SourceIndexer:
                     fname = item["fname"]
                     ext = item["ext"]
                     meta = item.get("meta")
+                    folder_norm = item.get("folder_norm") or str(Path(abs_str).parent).replace("\\", "/").rstrip("/").lower()
 
                     # Check first by (source_id, rel_path) for mount path agility, then by abs_path
                     tx_cur.execute("SELECT id, source_id, size_bytes, mtime, abs_path FROM files WHERE source_id = ? AND rel_path = ?", (self.source_id, rel_p))
@@ -173,14 +174,26 @@ class SourceIndexer:
                         )
                         if needs_update:
                             tx_cur.execute("""
-                                UPDATE files SET abs_path = ?, size_bytes = ?, mtime = ?, ctime = ?, fast_hash = ?, pair_id = ?, status = 'active'
+                                UPDATE files SET abs_path = ?, size_bytes = ?, mtime = ?, ctime = ?, fast_hash = ?, pair_id = ?, folder_norm = ?, status = 'active'
                                 WHERE id = ?
-                            """, (abs_str, size, mtime, ctime, fast_hash, pair_id, file_id))
+                            """, (abs_str, size, mtime, ctime, fast_hash, pair_id, folder_norm, file_id))
+                            if meta:
+                                tx_cur.execute("""
+                                    INSERT OR REPLACE INTO media_meta 
+                                    (file_id, width, height, duration_sec, video_codec, audio_codec, bitrate, fps, camera_make, camera_model, lens, iso, shutter, aperture, capture_date)
+                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """, (
+                                    file_id, meta.get("width"), meta.get("height"), meta.get("duration_sec"),
+                                    meta.get("video_codec"), meta.get("audio_codec"), meta.get("bitrate"),
+                                    meta.get("fps"), meta.get("camera_make"), meta.get("camera_model"),
+                                    meta.get("lens"), meta.get("iso"), meta.get("shutter"), meta.get("aperture"),
+                                    meta.get("capture_date")
+                                ))
                     else:
                         tx_cur.execute("""
-                            INSERT INTO files (source_id, rel_path, abs_path, filename, ext, size_bytes, mtime, ctime, media_type, fast_hash, pair_id, status)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
-                        """, (self.source_id, rel_p, abs_str, fname, ext, size, mtime, ctime, mtype, fast_hash, pair_id))
+                            INSERT INTO files (source_id, rel_path, abs_path, filename, ext, size_bytes, mtime, ctime, media_type, fast_hash, pair_id, folder_norm, status)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+                        """, (self.source_id, rel_p, abs_str, fname, ext, size, mtime, ctime, mtype, fast_hash, pair_id, folder_norm))
                         file_id = tx_cur.lastrowid
 
                         if meta:
@@ -214,6 +227,13 @@ class SourceIndexer:
             excluded_paths_norm.add(ep_str)
 
         system_skips = {"$recycle.bin", "system volume information", ".git", ".idea", ".vscode", "node_modules", ".gemini"}
+
+        # Preload known files for this source for fast O(1) incremental skipping
+        cursor.execute("SELECT id, rel_path, abs_path, size_bytes, mtime FROM files WHERE source_id = ?", (self.source_id,))
+        known_files = {
+            r["rel_path"]: (r["id"], r["size_bytes"], r["mtime"], r["abs_path"])
+            for r in cursor.fetchall()
+        }
 
         for root, dirs, files in os.walk(str(self.root_path)):
             while self.is_paused and self.is_running:
@@ -266,6 +286,24 @@ class SourceIndexer:
                 ctime = st.st_ctime
                 abs_str = str(abs_p.resolve())
 
+                # Incremental rescan check: skip hashing and ffprobe/exif if size and mtime are unchanged
+                k = known_files.get(rel_p)
+                if k and k[1] == size and abs(k[2] - mtime) <= 1.0 and k[3] == abs_str:
+                    discovered_paths.add(abs_str)
+                    self.scanned_count += 1
+                    self.total_size += size
+
+                    if self.scanned_count % 50 == 0 or self.scanned_count == 1:
+                        if self.progress_cb:
+                            self.progress_cb({
+                                "source_id": self.source_id,
+                                "scanned_count": self.scanned_count,
+                                "total_size": self.total_size,
+                                "current_file": fname,
+                                "elapsed_sec": round(time.time() - start_time, 1)
+                            })
+                    continue
+
                 discovered_paths.add(abs_str)
                 self.scanned_count += 1
                 self.total_size += size
@@ -285,6 +323,7 @@ class SourceIndexer:
                 # Sidecar grouping
                 base_stem = get_base_stem(abs_p)
                 pair_id = compute_pair_id(abs_p.parent, base_stem)
+                folder_norm = str(abs_p.parent).replace("\\", "/").rstrip("/").lower()
                 fast_hash = compute_fast_hash(abs_str, size)
 
                 # Extract metadata in memory first WITHOUT holding DB lock
@@ -301,6 +340,7 @@ class SourceIndexer:
                     "ctime": ctime,
                     "fast_hash": fast_hash,
                     "pair_id": pair_id,
+                    "folder_norm": folder_norm,
                     "mtype": mtype,
                     "rel_p": rel_p,
                     "fname": fname,
@@ -308,7 +348,7 @@ class SourceIndexer:
                     "meta": meta
                 })
 
-                if len(pending_items) >= 50:
+                if len(pending_items) >= 200:
                     flush_pending()
 
                 if self.scanned_count % 25 == 0 or self.scanned_count == 1:
@@ -328,6 +368,18 @@ class SourceIndexer:
 
         # Flush any remaining items
         flush_pending()
+
+        # Mark removed/deleted files that no longer exist on disk
+        cursor.execute("SELECT abs_path FROM files WHERE source_id = ? AND status = 'active'", (self.source_id,))
+        indexed_active = [r["abs_path"] for r in cursor.fetchall()]
+        missing_paths = [p for p in indexed_active if p not in discovered_paths]
+        if missing_paths:
+            with db_transaction() as tx:
+                tx_cur = tx.cursor()
+                for i in range(0, len(missing_paths), 500):
+                    chunk = missing_paths[i:i+500]
+                    q = ",".join("?" for _ in chunk)
+                    tx_cur.execute(f"UPDATE files SET status = 'deleted' WHERE source_id = ? AND abs_path IN ({q})", [self.source_id] + chunk)
 
         # Update last scanned time
         with db_transaction() as tx:

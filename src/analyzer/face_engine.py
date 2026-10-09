@@ -200,15 +200,13 @@ class FaceEngine:
 
     @staticmethod
     def _build_folder_sql(folder_filter: str, table_alias: str = "f") -> Tuple[str, List[str]]:
-        norm = folder_filter.replace("\\", "/").strip("/")
+        norm = folder_filter.replace("\\", "/").rstrip("/").lower()
         cond = f"""(
-            REPLACE({table_alias}.abs_path, char(92), '/') LIKE ? 
-            OR REPLACE({table_alias}.abs_path, char(92), '/') = ?
-            OR REPLACE({table_alias}.rel_path, char(92), '/') LIKE ? 
-            OR REPLACE({table_alias}.rel_path, char(92), '/') = ?
-            OR REPLACE({table_alias}.abs_path, char(92), '/') LIKE ?
+            {table_alias}.folder_norm = ? 
+            OR ({table_alias}.folder_norm >= ? AND {table_alias}.folder_norm < ?)
+            OR {table_alias}.rel_path LIKE ?
         )"""
-        params = [f"{norm}/%", norm, f"{norm}/%", norm, f"%/{norm}/%"]
+        params = [norm, norm + "/", norm + "0", f"{norm}/%"]
         return cond, params
 
     # -------------------------------------------------------------
@@ -414,46 +412,47 @@ class FaceEngine:
         else:
             known_people = known_people_cache
 
+        # Prepare stacked centroid matrix for instant vectorized M @ v matching
+        p_ids = list(known_people.keys())
+        if p_ids:
+            centroids_matrix = np.array([known_people[pid]["centroid"] for pid in p_ids], dtype=np.float32)
+        else:
+            centroids_matrix = np.empty((0, 128), dtype=np.float32)
+
         faces_stored = 0
         with db_transaction() as conn:
             cursor = conn.cursor()
 
             for det in detections:
                 emb_bytes = det["embedding"]
-                feat_vec = np.frombuffer(emb_bytes, dtype=np.float32)
+                feat_vec = np.frombuffer(emb_bytes, dtype=np.float32)[:128]
 
-                # Match against known people
+                # Match against known people via vectorized dot product
                 best_person_id = None
-                best_sim = -1.0
+                if len(p_ids) > 0:
+                    sims = centroids_matrix @ feat_vec
+                    best_idx = int(np.argmax(sims))
+                    best_sim = float(sims[best_idx])
+                    if best_sim >= SIMILARITY_MATCH_THRESHOLD:
+                        best_person_id = p_ids[best_idx]
 
-                for p_id, p_info in known_people.items():
-                    sim = float(np.dot(feat_vec, p_info["centroid"]))
-                    if sim > best_sim and sim >= SIMILARITY_MATCH_THRESHOLD:
-                        best_sim = sim
-                        best_person_id = p_id
+                        # Update running average centroid in memory and matrix
+                        c = known_people[best_person_id]["centroid"]
+                        cnt = known_people[best_person_id]["count"]
+                        new_c = (c * cnt + feat_vec) / (cnt + 1)
+                        norm = np.linalg.norm(new_c)
+                        if norm > 0:
+                            new_c = new_c / norm
+                        known_people[best_person_id]["centroid"] = new_c
+                        known_people[best_person_id]["count"] = cnt + 1
+                        centroids_matrix[best_idx] = new_c
 
-                # If no existing cluster matched, create a new person IMMEDIATELY on the fly
-                if best_person_id is None:
-                    cursor.execute("SELECT COUNT(*) FROM people WHERE name LIKE 'Unnamed Person%'")
-                    unnamed_num = cursor.fetchone()[0] + 1
-                    new_name = f"Unnamed Person {unnamed_num}"
-                    cursor.execute("INSERT INTO people (name) VALUES (?)", (new_name,))
-                    best_person_id = cursor.lastrowid
-                    known_people[best_person_id] = {
-                        "name": new_name,
-                        "centroid": feat_vec,
-                        "count": 1
-                    }
-                else:
-                    # Update running average centroid
-                    c = known_people[best_person_id]["centroid"]
-                    cnt = known_people[best_person_id]["count"]
-                    new_c = (c * cnt + feat_vec) / (cnt + 1)
-                    norm = np.linalg.norm(new_c)
-                    if norm > 0:
-                        new_c = new_c / norm
-                    known_people[best_person_id]["centroid"] = new_c
-                    known_people[best_person_id]["count"] += 1
+                        # Update in DB
+                        cursor.execute(
+                            "UPDATE people SET centroid = ?, face_count = ? WHERE id = ?",
+                            (new_c.tobytes(), cnt + 1, best_person_id)
+                        )
+                # Unmatched faces stay with best_person_id = None in the unassigned pool
 
                 bx, by, bw, bh = det["box"]
                 cursor.execute("""
@@ -505,32 +504,76 @@ class FaceEngine:
 
         return faces_stored
 
+    @staticmethod
+    def _recompute_person_centroid(cursor, person_id: int):
+        """Recomputes and stores the mean normalized centroid and face count for a person."""
+        cursor.execute("SELECT embedding FROM face_detections WHERE person_id = ?", (person_id,))
+        rows = cursor.fetchall()
+        if not rows:
+            cursor.execute("UPDATE people SET centroid = NULL, face_count = 0 WHERE id = ?", (person_id,))
+            return
+        vectors = [np.frombuffer(r["embedding"], dtype=np.float32)[:128] for r in rows if r["embedding"]]
+        if not vectors:
+            cursor.execute("UPDATE people SET centroid = NULL, face_count = 0 WHERE id = ?", (person_id,))
+            return
+        avg_vec = np.mean(vectors, axis=0).astype(np.float32)
+        norm = np.linalg.norm(avg_vec)
+        if norm > 0:
+            avg_vec = avg_vec / norm
+        cursor.execute(
+            "UPDATE people SET centroid = ?, face_count = ? WHERE id = ?",
+            (avg_vec.tobytes(), len(vectors), person_id)
+        )
+
     def _get_known_people_centroids(self) -> Dict[int, Dict[str, Any]]:
-        """Calculate the average normalized embedding for all people."""
+        """Retrieve stored normalized centroid embeddings for all unhidden people, backfilling any missing ones."""
         conn = get_db()
         cursor = conn.cursor()
-        cursor.execute("SELECT id, name FROM people WHERE is_hidden = 0")
-        people_rows = cursor.fetchall()
+        cursor.execute("SELECT id, name, centroid, face_count FROM people WHERE is_hidden = 0")
+        rows = cursor.fetchall()
         result = {}
+        missing_ids = []
 
-        for p in people_rows:
-            p_id = p["id"]
-            cursor.execute("SELECT embedding FROM face_detections WHERE person_id = ?", (p_id,))
-            emb_rows = cursor.fetchall()
-            if not emb_rows:
-                continue
+        for r in rows:
+            p_id = r["id"]
+            if r["centroid"] is not None and len(r["centroid"]) >= 512:
+                vec = np.frombuffer(r["centroid"], dtype=np.float32)[:128]
+                result[p_id] = {
+                    "name": r["name"] or f"Person #{p_id}",
+                    "centroid": vec,
+                    "count": r["face_count"] or 1
+                }
+            else:
+                missing_ids.append(p_id)
 
-            vectors = [np.frombuffer(r["embedding"], dtype=np.float32) for r in emb_rows]
-            avg_vec = np.mean(vectors, axis=0)
-            norm = np.linalg.norm(avg_vec)
-            if norm > 0:
-                avg_vec = avg_vec / norm
-
-            result[p_id] = {
-                "name": p["name"],
-                "centroid": avg_vec,
-                "count": len(vectors)
-            }
+        # Backfill any people that don't have stored centroids yet
+        if missing_ids:
+            with db_transaction() as wconn:
+                wcursor = wconn.cursor()
+                for p_id in missing_ids:
+                    wcursor.execute("SELECT embedding FROM face_detections WHERE person_id = ?", (p_id,))
+                    emb_rows = wcursor.fetchall()
+                    if not emb_rows:
+                        continue
+                    vectors = [np.frombuffer(er["embedding"], dtype=np.float32)[:128] for er in emb_rows if er["embedding"]]
+                    if not vectors:
+                        continue
+                    avg_vec = np.mean(vectors, axis=0).astype(np.float32)
+                    norm = np.linalg.norm(avg_vec)
+                    if norm > 0:
+                        avg_vec = avg_vec / norm
+                    wcursor.execute(
+                        "UPDATE people SET centroid = ?, face_count = ? WHERE id = ?",
+                        (avg_vec.tobytes(), len(vectors), p_id)
+                    )
+                    cursor.execute("SELECT name FROM people WHERE id = ?", (p_id,))
+                    p_name_row = cursor.fetchone()
+                    p_name = p_name_row["name"] if p_name_row else f"Person #{p_id}"
+                    result[p_id] = {
+                        "name": p_name or f"Person #{p_id}",
+                        "centroid": avg_vec,
+                        "count": len(vectors)
+                    }
 
         return result
 
@@ -538,10 +581,11 @@ class FaceEngine:
     # Auto-Clustering & Grouping of Unnamed Faces
     # -------------------------------------------------------------
 
-    def cluster_unassigned_faces(self, threshold: float = 0.40) -> Dict[str, Any]:
+    def cluster_unassigned_faces(self, threshold: float = 0.40, min_cluster_size: int = 2) -> Dict[str, Any]:
         """
-        Group unassigned faces (person_id IS NULL) into clusters.
-        Creates unnamed Person records ('Unnamed Person #X') with avatar.
+        Scalable chunked k-NN clustering for unassigned faces (person_id IS NULL).
+        Clusters with >= min_cluster_size faces form a new Person with persistent centroid.
+        Singletons stay in the unassigned pool without polluting people records.
         """
         conn = get_db()
         cursor = conn.cursor()
@@ -576,87 +620,84 @@ class FaceEngine:
         embeddings = embeddings / norms
 
         N = len(face_ids)
-        if N == 1:
-            # Single face: create a new person
-            with db_transaction() as wconn:
-                wcursor = wconn.cursor()
-                wcursor.execute("INSERT INTO people (name, avatar_face_id) VALUES (?, ?)", ("Unnamed Person", face_ids[0]))
-                p_id = wcursor.lastrowid
-                wcursor.execute("UPDATE face_detections SET person_id = ? WHERE id = ?", (p_id, face_ids[0]))
-            return {"clusters_formed": 1, "faces_grouped": 1}
+        if N < min_cluster_size:
+            return {"clusters_formed": 0, "faces_grouped": 0}
 
-        # Pairwise Cosine Distance = 1.0 - Cosine Similarity
-        # SFace cosine similarity is in [-1, 1], identical is 1.0.
-        sim_matrix = np.dot(embeddings, embeddings.T)
-        dist_matrix = np.maximum(0.0, 1.0 - sim_matrix)
-        # Ensure diagonal is exactly 0
-        np.fill_diagonal(dist_matrix, 0.0)
+        # Scalable chunked k-NN with Union-Find
+        parent = list(range(N))
+        def find(i):
+            path = []
+            while parent[i] != i:
+                path.append(i)
+                i = parent[i]
+            for node in path:
+                parent[node] = i
+            return i
 
-        # Hierarchical agglomerative clustering
-        try:
-            from scipy.spatial.distance import squareform
-            from scipy.cluster.hierarchy import linkage, fcluster
-            condensed = squareform(dist_matrix, checks=False)
-            Z = linkage(condensed, method="average")
-            # Distance threshold = 1.0 - similarity threshold (e.g. 1.0 - 0.40 = 0.60)
-            dist_threshold = max(0.1, 1.0 - threshold)
-            labels = fcluster(Z, t=dist_threshold, criterion="distance")
-        except Exception as e:
-            logger.warning(f"Clustering fallback to greedy graph: {e}")
-            labels = self._greedy_cluster(sim_matrix, threshold)
+        def union(i, j):
+            root_i = find(i)
+            root_j = find(j)
+            if root_i != root_j:
+                parent[root_i] = root_j
 
-        # Group face_ids by cluster label
+        chunk_size = 1024
+        for i in range(0, N, chunk_size):
+            chunk = embeddings[i : min(i + chunk_size, N)]
+            chunk_sims = np.dot(chunk, embeddings.T)
+            for local_idx in range(len(chunk)):
+                global_i = i + local_idx
+                sims_row = chunk_sims[local_idx]
+                matches = np.where(sims_row >= threshold)[0]
+                for j in matches:
+                    if global_i != j:
+                        union(global_i, int(j))
+
+        # Group face_ids by cluster root
         clusters: Dict[int, List[int]] = {}
-        for idx, lbl in enumerate(labels):
-            clusters.setdefault(lbl, []).append(face_ids[idx])
+        for idx in range(N):
+            root = find(idx)
+            clusters.setdefault(root, []).append(idx)
 
         clusters_formed = 0
         faces_grouped = 0
 
-        # Check existing unnamed people count for naming ("Unnamed Person 1", etc.)
+        # Check existing unnamed people count for naming
         cursor.execute("SELECT COUNT(*) FROM people WHERE name LIKE 'Unnamed Person%'")
         unnamed_base = cursor.fetchone()[0]
 
         with db_transaction() as wconn:
             wcursor = wconn.cursor()
-            for lbl, f_ids in clusters.items():
-                if not f_ids:
-                    continue
+            for root, indices in clusters.items():
+                if len(indices) < min_cluster_size:
+                    continue # Singletons stay unassigned
+
+                f_ids = [face_ids[idx] for idx in indices]
                 unnamed_base += 1
                 person_name = f"Unnamed Person {unnamed_base}"
                 avatar_face_id = f_ids[0]
 
-                wcursor.execute("INSERT INTO people (name, avatar_face_id) VALUES (?, ?)", (person_name, avatar_face_id))
+                # Compute cluster normalized centroid
+                cluster_vecs = embeddings[indices]
+                centroid = np.mean(cluster_vecs, axis=0).astype(np.float32)
+                c_norm = np.linalg.norm(centroid)
+                if c_norm > 0:
+                    centroid = centroid / c_norm
+
+                wcursor.execute(
+                    "INSERT INTO people (name, avatar_face_id, centroid, face_count) VALUES (?, ?, ?, ?)",
+                    (person_name, avatar_face_id, centroid.tobytes(), len(f_ids))
+                )
                 new_person_id = wcursor.lastrowid
 
                 placeholders = ",".join("?" for _ in f_ids)
-                wcursor.execute(f"UPDATE face_detections SET person_id = ? WHERE id IN ({placeholders})", [new_person_id] + f_ids)
+                wcursor.execute(
+                    f"UPDATE face_detections SET person_id = ? WHERE id IN ({placeholders})",
+                    [new_person_id] + f_ids
+                )
                 clusters_formed += 1
                 faces_grouped += len(f_ids)
 
         return {"clusters_formed": clusters_formed, "faces_grouped": faces_grouped}
-
-    def _greedy_cluster(self, sim_matrix: np.ndarray, threshold: float) -> List[int]:
-        """Greedy connected-component fallback clustering."""
-        n = sim_matrix.shape[0]
-        visited = [False] * n
-        labels = [0] * n
-        current_cluster = 1
-
-        for i in range(n):
-            if not visited[i]:
-                queue = [i]
-                visited[i] = True
-                labels[i] = current_cluster
-                while queue:
-                    curr = queue.pop(0)
-                    for j in range(n):
-                        if not visited[j] and sim_matrix[curr, j] >= threshold:
-                            visited[j] = True
-                            labels[j] = current_cluster
-                            queue.append(j)
-                current_cluster += 1
-        return labels
 
     # -------------------------------------------------------------
     # Person & Face Management Actions (Name, Merge, Unlink)
@@ -749,6 +790,9 @@ class FaceEngine:
             # Delete source people
             cursor.execute(f"DELETE FROM people WHERE id IN ({placeholders})", source_ids)
 
+            # Recompute centroid and face count for target person
+            self._recompute_person_centroid(cursor, target_person_id)
+
             # Sync speaker tags for newly associated files if target person is named
             if not target_name.startswith("Unnamed Person"):
                 cursor.execute("SELECT DISTINCT file_id FROM face_detections WHERE person_id = ?", (target_person_id,))
@@ -789,6 +833,8 @@ class FaceEngine:
                     new_avatar = next_face[0] if next_face else None
                     cursor.execute("UPDATE people SET avatar_face_id = ? WHERE id = ?", (new_avatar, old_person_id))
 
+                self._recompute_person_centroid(cursor, old_person_id)
+
         return True
 
     def assign_face(self, face_id: int, target_person_id: int) -> bool:
@@ -800,7 +846,15 @@ class FaceEngine:
             if not person:
                 raise ValueError("Target person does not exist")
 
+            cursor.execute("SELECT person_id FROM face_detections WHERE id = ?", (face_id,))
+            prev_face = cursor.fetchone()
+            old_person_id = prev_face["person_id"] if prev_face else None
+
             cursor.execute("UPDATE face_detections SET person_id = ? WHERE id = ?", (target_person_id, face_id))
+
+            self._recompute_person_centroid(cursor, target_person_id)
+            if old_person_id and old_person_id != target_person_id:
+                self._recompute_person_centroid(cursor, old_person_id)
 
             # Auto-tag file if person is named
             p_name = person["name"]
@@ -1471,7 +1525,7 @@ class FaceEngine:
             ))
             ref_file_id = cursor.lastrowid
 
-            cursor.execute("INSERT INTO people (name) VALUES (?)", (person_name,))
+            cursor.execute("INSERT INTO people (name, centroid, face_count) VALUES (?, ?, 1)", (person_name, feat_bytes))
             new_person_id = cursor.lastrowid
 
             bx, by, bw, bh = int(target_face[0]), int(target_face[1]), int(target_face[2]), int(target_face[3])
