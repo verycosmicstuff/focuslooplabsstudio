@@ -107,3 +107,33 @@ class PersonMergeRequest(BaseModel):
 class FaceAssignRequest(BaseModel):
     target_person_id: int
 
+class SemanticSearchRequest(BaseModel):
+    query: str
+    source_id: Optional[int] = None
+    folder: Optional[str] = None
+    media_type: str = "all" # "all", "photo", "video", "audio"
+    limit: int = 50
+    min_score: float = 0.20
+    modality: str = "all" # "all", "vision_frame", "audio_track", "text_note"
+
+class SemanticSimilarRequest(BaseModel):
+    file_id: int
+    source_id: Optional[int] = None
+    folder: Optional[str] = None
+    limit: int = 50
+    min_score: float = 0.40
+
+class ScriptMatchRequest(BaseModel):
+    script_text: str
+    source_id: Optional[int] = None
+    folder: Optional[str] = None
+    limit_per_beat: int = 3
+    min_score: float = 0.20
+
+class SemanticIndexRequest(BaseModel):
+    source_id: Optional[int] = None
+    folder: Optional[str] = None
+    media_type: str = "all"
+    force_rescan: bool = False
+    keyframe_step_sec: float = 4.0
+

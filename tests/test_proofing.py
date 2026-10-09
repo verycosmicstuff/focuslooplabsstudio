@@ -32,8 +32,11 @@ class TestProofingAndWatermark(unittest.TestCase):
         cls.test_db_path = cls.test_dir / "test_proofing.db"
         src.config.DB_PATH = cls.test_db_path
         src.core.db._thread_local.conn = None
-        from src.core.db import init_db
+        from src.core.db import init_db, get_db
         init_db()
+        conn = get_db()
+        conn.cursor().execute("INSERT OR IGNORE INTO sources (id, path, label, is_online) VALUES (1, ?, 'Mock Source', 1)", (str(cls.test_dir),))
+        conn.commit()
 
         # Create sample base test image (3000 x 2000)
         cls.sample_photo = cls.test_dir / "DSCF1001.JPG"
@@ -65,7 +68,7 @@ class TestProofingAndWatermark(unittest.TestCase):
         src.config.DB_PATH = cls.orig_db_path
         close_db()
         if cls.test_dir.exists():
-            shutil.rmtree(cls.test_dir)
+            shutil.rmtree(cls.test_dir, ignore_errors=True)
 
     def test_1_text_watermarking_diagonal_grid(self):
         """Test diagonal repeating grid text watermark."""

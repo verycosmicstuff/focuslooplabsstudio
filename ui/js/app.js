@@ -54,23 +54,23 @@ function showToast(message, type = 'info') {
   }, 2800);
 }
 
-async function openFileLocation(filePath, openFolder = false) {
-  if (!filePath) return;
+async function openFileLocation(filePath, openFolder = false, fileId = null) {
+  if (!filePath && !fileId) return;
   try {
     showToast(openFolder ? 'Opening folder...' : 'Opening in File Explorer...', 'info');
     const res = await fetch(API_BASE + '/api/files/open-location', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: filePath, open_folder: openFolder })
+      body: JSON.stringify({ path: filePath, open_folder: openFolder, file_id: fileId })
     });
     const data = await res.json();
     if (!res.ok) {
-      showToast('Could not open: ' + (data.detail || 'File not found'), 'error');
+      showToast('Could not open: ' + (data.detail || 'File not accessible'), 'error');
     } else {
       showToast(openFolder ? 'Folder opened in Explorer' : 'File revealed in Explorer', 'success');
     }
   } catch (err) {
-    showToast('Failed to open location: ' + err, 'error');
+    showToast('Failed to open location: ' + err.message, 'error');
   }
 }
 
@@ -229,7 +229,8 @@ document.querySelectorAll('.nav-item').forEach(item => {
       organizer: 'Smart Media Organizer',
       proofing: 'Client Proofing, Watermarking & Selects',
       tags: 'Media Tags, Speakers & Catalog Manager',
-      faces: 'People & Faces Catalog (Google Photos Style)'
+      faces: 'People & Faces Catalog (Google Photos Style)',
+      semantic: 'AI Semantic Media Search & B-Roll Storyboard (EmbeddingGemma 2)'
     };
     document.getElementById('current-view-title').innerText = titles[currentTab] || 'SaveSpace Pro';
     refreshCurrentTab();
@@ -299,6 +300,7 @@ function refreshCurrentTab() {
   else if (currentTab === 'proofing') loadProofing();
   else if (currentTab === 'tags') loadTagsCatalog();
   else if (currentTab === 'faces') loadFacesCatalog();
+  else if (currentTab === 'semantic') loadSemanticTab();
 }
 
 async function loadOverview() {
@@ -5035,8 +5037,8 @@ if (btnPrevModalReveal) {
   btnPrevModalReveal.addEventListener('click', () => {
     const item = previewModalState.items[previewModalState.currentIndex];
     const p = item?.abs_path || item?.path;
-    if (p) {
-      openFileLocation(p, false);
+    if (p || item?.id || item?.file_id) {
+      openFileLocation(p, false, item?.file_id || item?.id);
     }
   });
 }
@@ -7961,6 +7963,683 @@ if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', setupFacesEventListeners);
 } else {
   setupFacesEventListeners();
+}
+
+// =====================================================================
+// SEMANTIC AI ENGINE CONTROLLER (EMBEDDING GEMMA 2)
+// =====================================================================
+
+let semanticActiveSubtab = 'search';
+let semanticIndexPollingTimer = null;
+
+function setupSemanticEventListeners() {
+  // Subtabs switching
+  const btnSearch = document.getElementById('subtab-btn-semantic-search');
+  const btnScript = document.getElementById('subtab-btn-script-matcher');
+  const btnDupes = document.getElementById('subtab-btn-semantic-duplicates');
+
+  const viewSearch = document.getElementById('view-semantic-search');
+  const viewScript = document.getElementById('view-script-matcher');
+  const viewDupes = document.getElementById('view-semantic-duplicates');
+
+  if (btnSearch && btnScript && btnDupes) {
+    btnSearch.addEventListener('click', () => {
+      semanticActiveSubtab = 'search';
+      btnSearch.className = 'btn btn-primary btn-sm';
+      btnScript.className = 'btn btn-secondary btn-sm';
+      btnDupes.className = 'btn btn-secondary btn-sm';
+      if (viewSearch) viewSearch.style.display = 'block';
+      if (viewScript) viewScript.style.display = 'none';
+      if (viewDupes) viewDupes.style.display = 'none';
+    });
+
+    btnScript.addEventListener('click', () => {
+      semanticActiveSubtab = 'script';
+      btnSearch.className = 'btn btn-secondary btn-sm';
+      btnScript.className = 'btn btn-primary btn-sm';
+      btnDupes.className = 'btn btn-secondary btn-sm';
+      if (viewSearch) viewSearch.style.display = 'none';
+      if (viewScript) viewScript.style.display = 'block';
+      if (viewDupes) viewDupes.style.display = 'none';
+    });
+
+    btnDupes.addEventListener('click', () => {
+      semanticActiveSubtab = 'dupes';
+      btnSearch.className = 'btn btn-secondary btn-sm';
+      btnScript.className = 'btn btn-secondary btn-sm';
+      btnDupes.className = 'btn btn-primary btn-sm';
+      if (viewSearch) viewSearch.style.display = 'none';
+      if (viewScript) viewScript.style.display = 'none';
+      if (viewDupes) viewDupes.style.display = 'block';
+    });
+  }
+
+  // Search input & button
+  const inputQuery = document.getElementById('input-semantic-query');
+  const btnDoSearch = document.getElementById('btn-do-semantic-search');
+  if (btnDoSearch) {
+    btnDoSearch.addEventListener('click', () => executeSemanticSearch());
+  }
+  if (inputQuery) {
+    inputQuery.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') executeSemanticSearch();
+    });
+  }
+
+  // Drive scope dropdown
+  const selSource = document.getElementById('sel-semantic-source');
+  if (selSource) {
+    selSource.addEventListener('change', async () => {
+      await updateSemanticFolderDropdown();
+      if (semanticActiveSubtab === 'search' && inputQuery && inputQuery.value.trim()) {
+        executeSemanticSearch();
+      }
+    });
+  }
+
+  // Folder dropdown
+  const selFolder = document.getElementById('sel-semantic-folder');
+  if (selFolder) {
+    selFolder.addEventListener('change', () => {
+      if (semanticActiveSubtab === 'search' && inputQuery && inputQuery.value.trim()) {
+        executeSemanticSearch();
+      }
+    });
+  }
+
+  // Media type filter
+  const selMediaType = document.getElementById('sel-semantic-media-type');
+  if (selMediaType) {
+    selMediaType.addEventListener('change', () => {
+      if (semanticActiveSubtab === 'search' && inputQuery && inputQuery.value.trim()) {
+        executeSemanticSearch();
+      }
+    });
+  }
+
+  // Indexing buttons
+  const btnStartIndex = document.getElementById('btn-start-semantic-index');
+  if (btnStartIndex) {
+    btnStartIndex.addEventListener('click', () => startSemanticIndexing());
+  }
+  const btnCancelIndex = document.getElementById('btn-cancel-semantic-index');
+  if (btnCancelIndex) {
+    btnCancelIndex.addEventListener('click', () => stopSemanticIndexing());
+  }
+
+  // Script Matcher run button
+  const btnRunScript = document.getElementById('btn-run-script-match');
+  if (btnRunScript) {
+    btnRunScript.addEventListener('click', () => executeScriptMatcher());
+  }
+
+  // Duplicate scan button
+  const btnScanDupes = document.getElementById('btn-scan-semantic-duplicates');
+  if (btnScanDupes) {
+    btnScanDupes.addEventListener('click', () => executeSemanticDuplicatesScan());
+  }
+}
+
+async function loadSemanticTab() {
+  const selSource = document.getElementById('sel-semantic-source');
+  if (selSource && selSource.options.length <= 1 && Array.isArray(sourcesData)) {
+    sourcesData.forEach(s => {
+      const opt = document.createElement('option');
+      opt.value = s.id;
+      opt.textContent = `${s.label} (${s.path})`;
+      selSource.appendChild(opt);
+    });
+  }
+  await updateSemanticFolderDropdown();
+  await checkSemanticIndexingStatus();
+}
+
+async function updateSemanticFolderDropdown() {
+  const selSource = document.getElementById('sel-semantic-source');
+  const wrapperFolder = document.getElementById('wrapper-semantic-folder');
+  const selFolder = document.getElementById('sel-semantic-folder');
+  if (!selSource || !wrapperFolder || !selFolder) return;
+
+  const sourceId = selSource.value;
+  if (!sourceId) {
+    wrapperFolder.style.display = 'none';
+    selFolder.innerHTML = '<option value="">📁 Entire Drive (All Folders)</option>';
+    return;
+  }
+
+  wrapperFolder.style.display = 'flex';
+  try {
+    const res = await fetch(`${API_BASE}/api/tags/folders?source_id=${sourceId}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const folders = data.folders || [];
+    const currentVal = selFolder.value;
+    selFolder.innerHTML = '<option value="">📁 Entire Drive (All Folders)</option>';
+    if (Array.isArray(folders)) {
+      folders.forEach(f => {
+        const pathVal = f.path || f;
+        const name = f.name || pathVal;
+        const count = f.file_count !== undefined ? ` (${f.file_count})` : '';
+        const opt = document.createElement('option');
+        opt.value = pathVal;
+        opt.textContent = `📁 ${name}${count}`;
+        if (pathVal === currentVal) opt.selected = true;
+        selFolder.appendChild(opt);
+      });
+    }
+  } catch (err) {
+    console.error('Failed to load semantic folder options:', err);
+  }
+}
+
+async function executeSemanticSearch() {
+  const inputQuery = document.getElementById('input-semantic-query');
+  const query = inputQuery ? inputQuery.value.trim() : '';
+  if (!query) {
+    showToast('Please enter a description to search.', 'info');
+    return;
+  }
+
+  const selSource = document.getElementById('sel-semantic-source');
+  const selFolder = document.getElementById('sel-semantic-folder');
+  const selMediaType = document.getElementById('sel-semantic-media-type');
+  const grid = document.getElementById('semantic-results-grid');
+  const summary = document.getElementById('semantic-results-summary');
+  const emptyState = document.getElementById('semantic-empty-state');
+
+  if (summary) {
+    summary.style.display = 'block';
+    summary.innerHTML = `<span style="color:var(--accent-cyan);">Searching library for:</span> "<em>${escapeHtml(query)}</em>"...`;
+  }
+  if (grid) grid.innerHTML = '<div style="color:var(--text-muted); padding:30px; grid-column:1/-1; text-align:center;">Extracting Gemma 2 vector and computing cosine similarity across assets...</div>';
+  if (emptyState) emptyState.style.display = 'none';
+
+  const sourceId = selSource ? selSource.value : '';
+  const folder = selFolder ? selFolder.value : '';
+  const mediaType = selMediaType ? selMediaType.value : 'all';
+
+  const params = new URLSearchParams({
+    q: query,
+    media_type: mediaType,
+    limit: 60,
+    min_score: 0.15
+  });
+  if (sourceId) params.append('source_id', sourceId);
+  if (folder) params.append('folder', folder);
+
+  try {
+    const res = await fetch(`${API_BASE}/api/semantic/search?${params.toString()}`);
+    if (!res.ok) throw new Error('Search failed');
+    const data = await res.json();
+    const results = data.results || [];
+
+    if (summary) {
+      summary.innerHTML = `Found <strong style="color:#fff;">${results.length}</strong> matching assets for "<em>${escapeHtml(query)}</em>"`;
+    }
+
+    if (results.length === 0) {
+      if (grid) grid.innerHTML = `
+        <div style="grid-column:1/-1; text-align:center; padding:40px; color:var(--text-muted);">
+          <div style="font-size:28px; margin-bottom:8px;">🔍</div>
+          <p>No files matched your description. Try indexing more folders or relaxing your query.</p>
+        </div>`;
+      return;
+    }
+
+    renderSemanticCards(grid, results);
+  } catch (err) {
+    showToast('Semantic search failed: ' + err.message, 'error');
+    if (grid) grid.innerHTML = `<div style="grid-column:1/-1; color:var(--accent-red); padding:20px; text-align:center;">Error: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderSemanticCards(container, items) {
+  if (!container) return;
+  container.innerHTML = '';
+  if (!items || items.length === 0) {
+    container.innerHTML = '<div style="color:var(--text-muted); padding:30px; grid-column:1/-1; text-align:center;">No matching assets found. Try a different query or lower the confidence threshold.</div>';
+    return;
+  }
+
+  items.forEach(item => {
+    const card = document.createElement('div');
+    card.className = 'card semantic-result-card';
+    card.style.cssText = 'overflow:hidden; display:flex; flex-direction:column; background:var(--bg-card); border:1px solid var(--border-color); border-radius:8px; transition:transform 0.2s, box-shadow 0.2s;';
+
+    const matchPct = Math.round(Math.min(100, Math.max(0, item.score * 100)));
+    const isVideo = item.media_type === 'video';
+    const typeLabel = isVideo ? '🎬 VIDEO' : '📷 PHOTO';
+    const timeLabel = (isVideo && item.timestamp_sec > 0) ? ` @ ${formatSeconds(item.timestamp_sec)}` : '';
+    const offlineBadge = !item.source_online ? '<span class="badge" style="background:#dc2626; color:#fff; font-size:10px; margin-left:4px;">OFFLINE</span>' : '';
+
+    card.innerHTML = `
+      <div class="semantic-card-thumb-wrap" style="position:relative; width:100%; aspect-ratio:16/9; background:#000; overflow:hidden; cursor:pointer;" title="Click to preview asset in full resolution">
+        <img src="${item.thumbnail_url}" alt="${escapeHtml(item.filename)}" loading="lazy" style="width:100%; height:100%; object-fit:cover;" onerror="this.src='/ui/img/placeholder.png';">
+        <div style="position:absolute; top:6px; left:6px; display:flex; gap:4px;">
+          <span class="badge" style="background:rgba(15,23,42,0.85); font-size:10px; font-weight:700; color:#fff; border:1px solid rgba(255,255,255,0.15);">${typeLabel}${timeLabel}</span>
+          ${offlineBadge}
+        </div>
+        <div style="position:absolute; bottom:6px; right:6px;">
+          <span class="badge" style="background:linear-gradient(135deg, #059669, #10b981); color:#fff; font-weight:700; font-size:11px; box-shadow:0 2px 4px rgba(0,0,0,0.5);">
+            ${matchPct}% Match
+          </span>
+        </div>
+      </div>
+      <div style="padding:10px; display:flex; flex-direction:column; flex:1; justify-content:space-between; gap:8px;">
+        <div>
+          <div style="font-size:12px; font-weight:600; color:#fff; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(item.filename)}">
+            ${escapeHtml(item.filename)}
+          </div>
+          <div style="font-size:11px; color:var(--text-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:2px;" title="${escapeHtml(item.rel_path)}">
+            📁 ${escapeHtml(item.source_label)}: ${escapeHtml(item.rel_path)}
+          </div>
+        </div>
+        <div style="display:flex; gap:6px; justify-content:flex-end; border-top:1px solid rgba(255,255,255,0.06); padding-top:8px;">
+          <button class="btn btn-secondary btn-sm btn-semantic-similar" style="padding:3px 8px; font-size:11px;" title="Find visually similar photos and shots">
+            🔍 More Like This
+          </button>
+          <button class="btn btn-secondary btn-sm btn-semantic-reveal" style="padding:3px 8px; font-size:11px;" title="Reveal in File Explorer">
+            📂 Reveal
+          </button>
+        </div>
+      </div>
+    `;
+
+    // DOM event listeners to avoid string interpolation syntax errors with quotes/backslashes
+    const btnSimilar = card.querySelector('.btn-semantic-similar');
+    if (btnSimilar) {
+      btnSimilar.addEventListener('click', (e) => {
+        e.stopPropagation();
+        triggerFindSimilar(item.file_id, item.filename);
+      });
+    }
+
+    const btnReveal = card.querySelector('.btn-semantic-reveal');
+    if (btnReveal) {
+      btnReveal.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openFileLocation(item.abs_path, false, item.file_id);
+      });
+    }
+
+    const thumbWrap = card.querySelector('.semantic-card-thumb-wrap');
+    if (thumbWrap) {
+      thumbWrap.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (typeof window.openPhotoPreview === 'function') {
+          window.openPhotoPreview(item, items);
+        }
+      });
+    }
+
+    card.addEventListener('contextmenu', (e) => {
+      showContextMenu(e, {
+        filename: item.filename,
+        abs_path: item.abs_path,
+        folder_path: item.abs_path ? item.abs_path.replace(/[/\\][^/\\]+$/, '') : '',
+        file_id: item.file_id,
+        can_queue: isVideo
+      });
+    });
+
+    container.appendChild(card);
+  });
+}
+
+function formatSeconds(sec) {
+  if (!sec || sec <= 0) return '00:00';
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+}
+
+async function triggerFindSimilar(fileId, filename) {
+  showToast(`Finding visually similar assets for ${filename}...`, 'info');
+  const selSource = document.getElementById('sel-semantic-source');
+  const selFolder = document.getElementById('sel-semantic-folder');
+  const grid = document.getElementById('semantic-results-grid');
+  const summary = document.getElementById('semantic-results-summary');
+
+  if (summary) {
+    summary.style.display = 'block';
+    summary.innerHTML = `<span style="color:var(--accent-cyan);">Visual Similarity:</span> Assets matching "<strong>${escapeHtml(filename)}</strong>"`;
+  }
+  if (grid) grid.innerHTML = '<div style="color:var(--text-muted); padding:30px; grid-column:1/-1; text-align:center;">Extracting visual features and searching library...</div>';
+
+  const payload = {
+    file_id: fileId,
+    source_id: selSource && selSource.value ? parseInt(selSource.value) : null,
+    folder: selFolder && selFolder.value ? selFolder.value : null,
+    limit: 40,
+    min_score: 0.35
+  };
+
+  try {
+    const res = await fetch(`${API_BASE}/api/semantic/similar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error('Similar search failed');
+    const data = await res.json();
+    const results = data.results || [];
+    if (summary) {
+      summary.innerHTML = `Found <strong style="color:#fff;">${results.length}</strong> visually similar assets to "<strong>${escapeHtml(filename)}</strong>"`;
+    }
+    renderSemanticCards(grid, results);
+  } catch (err) {
+    showToast('Failed to find similar: ' + err.message, 'error');
+  }
+}
+
+async function executeScriptMatcher() {
+  const textarea = document.getElementById('textarea-script-text');
+  const scriptText = textarea ? textarea.value.trim() : '';
+  if (!scriptText) {
+    showToast('Please enter script narration text.', 'info');
+    return;
+  }
+
+  const container = document.getElementById('script-storyboard-container');
+  const selSource = document.getElementById('sel-semantic-source');
+  const selFolder = document.getElementById('sel-semantic-folder');
+
+  if (container) {
+    container.innerHTML = '<div style="padding:30px; text-align:center; color:var(--text-muted);">Parsing narration script beats and ranking matching B-Roll footage across all drives...</div>';
+  }
+
+  const payload = {
+    script_text: scriptText,
+    source_id: selSource && selSource.value ? parseInt(selSource.value) : null,
+    folder: selFolder && selFolder.value ? selFolder.value : null,
+    limit_per_beat: 3,
+    min_score: 0.15
+  };
+
+  try {
+    const res = await fetch(`${API_BASE}/api/semantic/script_match`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error('Script match failed');
+    const data = await res.json();
+    const beats = data.beats || [];
+
+    if (!container) return;
+    container.innerHTML = '';
+
+    if (beats.length === 0) {
+      container.innerHTML = '<div style="padding:30px; text-align:center; color:var(--text-muted);">No beats could be parsed from the provided text.</div>';
+      return;
+    }
+
+    beats.forEach(beat => {
+      const beatCard = document.createElement('div');
+      beatCard.style.cssText = 'background:var(--bg-card); border:1px solid var(--border-color); border-radius:8px; padding:14px;';
+
+      const matches = beat.matches || [];
+      let matchesHtml = '';
+
+      if (matches.length === 0) {
+        matchesHtml = '<div style="color:var(--text-muted); font-size:12px; padding:10px 0;">No matching B-roll found for this sentence beat.</div>';
+      } else {
+        const cardsHtml = matches.map((m, mIdx) => {
+          const pct = Math.round(m.score * 100);
+          const time = (m.media_type === 'video' && m.timestamp_sec > 0) ? ` @ ${formatSeconds(m.timestamp_sec)}` : '';
+          return `
+            <div class="script-match-card" data-match-idx="${mIdx}" style="width:200px; flex-shrink:0; background:rgba(0,0,0,0.3); border:1px solid rgba(255,255,255,0.08); border-radius:6px; overflow:hidden;">
+              <div class="script-match-thumb-wrap" style="position:relative; aspect-ratio:16/9; background:#000; cursor:pointer;" title="Click to preview">
+                <img src="${m.thumbnail_url}" style="width:100%; height:100%; object-fit:cover;" onerror="this.src='/ui/img/placeholder.png';">
+                <span class="badge" style="position:absolute; bottom:4px; right:4px; background:#059669; font-size:10px; font-weight:700;">${pct}%</span>
+              </div>
+              <div style="padding:6px 8px;">
+                <div style="font-size:11px; font-weight:600; color:#fff; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(m.filename)}">${escapeHtml(m.filename)}</div>
+                <div style="font-size:10px; color:var(--text-muted); margin-top:2px;">${m.media_type.toUpperCase()}${time}</div>
+                <div style="margin-top:6px; text-align:right;">
+                  <button class="btn btn-secondary btn-sm btn-script-reveal" data-match-idx="${mIdx}" style="padding:2px 8px; font-size:10px;" title="Reveal in File Explorer">📂 Reveal</button>
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('');
+        matchesHtml = `<div style="display:flex; gap:10px; overflow-x:auto; padding-top:6px;">${cardsHtml}</div>`;
+      }
+
+      beatCard.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:8px;">
+          <div>
+            <span class="badge" style="background:var(--accent-cyan); color:#000; font-weight:700; font-size:11px; margin-right:6px;">Beat #${beat.beat_index}</span>
+            <span style="font-size:13px; font-weight:600; color:#fff;">"${escapeHtml(beat.text)}"</span>
+          </div>
+          <span style="font-size:11px; color:var(--text-muted);">${matches.length} candidates</span>
+        </div>
+        ${matchesHtml}
+      `;
+
+      // Safe event listeners without string concatenation
+      beatCard.querySelectorAll('.btn-script-reveal').forEach(btn => {
+        const mIdx = parseInt(btn.dataset.matchIdx, 10);
+        const m = matches[mIdx];
+        if (m) {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openFileLocation(m.abs_path, false, m.file_id);
+          });
+        }
+      });
+
+      beatCard.querySelectorAll('.script-match-card').forEach(mCard => {
+        const mIdx = parseInt(mCard.dataset.matchIdx, 10);
+        const m = matches[mIdx];
+        if (!m) return;
+
+        const thumb = mCard.querySelector('.script-match-thumb-wrap');
+        if (thumb) {
+          thumb.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (typeof window.openPhotoPreview === 'function') {
+              window.openPhotoPreview(m, matches);
+            }
+          });
+        }
+
+        mCard.addEventListener('contextmenu', (e) => {
+          showContextMenu(e, {
+            filename: m.filename,
+            abs_path: m.abs_path,
+            folder_path: m.abs_path ? m.abs_path.replace(/[/\\][^/\\]+$/, '') : '',
+            file_id: m.file_id,
+            can_queue: m.media_type === 'video'
+          });
+        });
+      });
+
+      container.appendChild(beatCard);
+    });
+  } catch (err) {
+    showToast('Script match failed: ' + err.message, 'error');
+  }
+}
+
+async function executeSemanticDuplicatesScan() {
+  const container = document.getElementById('semantic-duplicates-container');
+  const selSource = document.getElementById('sel-semantic-source');
+  const selFolder = document.getElementById('sel-semantic-folder');
+
+  if (container) {
+    container.innerHTML = '<div style="padding:30px; text-align:center; color:var(--text-muted);">Comparing visual embeddings across library to group duplicate compositions...</div>';
+  }
+
+  const params = new URLSearchParams({ threshold: 0.88 });
+  if (selSource && selSource.value) params.append('source_id', selSource.value);
+  if (selFolder && selFolder.value) params.append('folder', selFolder.value);
+
+  try {
+    const res = await fetch(`${API_BASE}/api/semantic/duplicates?${params.toString()}`);
+    if (!res.ok) throw new Error('Duplicate scan failed');
+    const data = await res.json();
+    const clusters = data.clusters || [];
+
+    if (!container) return;
+    container.innerHTML = '';
+
+    if (clusters.length === 0) {
+      container.innerHTML = '<div style="padding:30px; text-align:center; color:var(--text-muted);">No semantic duplicate clusters found at the current threshold.</div>';
+      return;
+    }
+
+    clusters.forEach(cl => {
+      const clusterCard = document.createElement('div');
+      clusterCard.style.cssText = 'background:var(--bg-card); border:1px solid var(--border-color); border-radius:8px; padding:12px; margin-bottom:12px;';
+      const files = cl.files || [];
+      const filesHtml = files.map((f, fIdx) => `
+        <div class="dupe-cluster-item" data-fidx="${fIdx}" style="display:flex; align-items:center; justify-content:space-between; background:rgba(0,0,0,0.25); border:1px solid rgba(255,255,255,0.06); border-radius:6px; padding:6px 10px; margin-top:6px;">
+          <div style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; max-width:70%;">
+            📁 <span style="color:#fff; font-weight:600;">${escapeHtml(f.filename)}</span>
+            <span style="color:var(--text-muted); font-size:11px; margin-left:6px;">${escapeHtml(f.rel_path)}</span>
+          </div>
+          <button class="btn btn-secondary btn-sm btn-dupe-cluster-reveal" data-fidx="${fIdx}" style="padding:2px 8px; font-size:11px;" title="Reveal in File Explorer">📂 Reveal</button>
+        </div>
+      `).join('');
+
+      clusterCard.innerHTML = `
+        <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
+          <strong style="color:var(--accent-cyan); font-size:13px;">Cluster #${cl.cluster_id} (${cl.count} redundant shots)</strong>
+        </div>
+        <div>${filesHtml}</div>
+      `;
+
+      clusterCard.querySelectorAll('.btn-dupe-cluster-reveal').forEach(btn => {
+        const fIdx = parseInt(btn.dataset.fidx, 10);
+        const f = files[fIdx];
+        if (f) {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openFileLocation(f.abs_path, false, f.file_id);
+          });
+        }
+      });
+
+      clusterCard.querySelectorAll('.dupe-cluster-item').forEach(itemRow => {
+        const fIdx = parseInt(itemRow.dataset.fidx, 10);
+        const f = files[fIdx];
+        if (!f) return;
+        itemRow.addEventListener('contextmenu', (e) => {
+          showContextMenu(e, {
+            filename: f.filename,
+            abs_path: f.abs_path,
+            folder_path: f.abs_path ? f.abs_path.replace(/[/\\][^/\\]+$/, '') : '',
+            file_id: f.file_id,
+            can_queue: false
+          });
+        });
+      });
+
+      container.appendChild(clusterCard);
+    });
+  } catch (err) {
+    showToast('Failed to scan semantic duplicates: ' + err.message, 'error');
+  }
+}
+
+async function startSemanticIndexing() {
+  const selSource = document.getElementById('sel-semantic-source');
+  const selFolder = document.getElementById('sel-semantic-folder');
+  const selMediaType = document.getElementById('sel-semantic-media-type');
+
+  const payload = {
+    source_id: selSource && selSource.value ? parseInt(selSource.value) : null,
+    folder: selFolder && selFolder.value ? selFolder.value : null,
+    media_type: selMediaType ? selMediaType.value : 'all',
+    force_rescan: false,
+    keyframe_step_sec: 4.0
+  };
+
+  try {
+    const res = await fetch(`${API_BASE}/api/semantic/index_scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    showToast(data.message || 'Started semantic indexing', 'success');
+    pollSemanticIndexStatus();
+  } catch (err) {
+    showToast('Failed to start indexing: ' + err.message, 'error');
+  }
+}
+
+async function stopSemanticIndexing() {
+  try {
+    await fetch(`${API_BASE}/api/semantic/scan/stop`, { method: 'POST' });
+    showToast('Semantic indexing stopped.', 'info');
+    if (semanticIndexPollingTimer) {
+      clearInterval(semanticIndexPollingTimer);
+      semanticIndexPollingTimer = null;
+    }
+    const container = document.getElementById('semantic-scan-progress-bar-container');
+    if (container) container.style.display = 'none';
+  } catch (err) {
+    showToast('Failed to stop indexing: ' + err.message, 'error');
+  }
+}
+
+async function checkSemanticIndexingStatus() {
+  try {
+    const res = await fetch(`${API_BASE}/api/semantic/status`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const container = document.getElementById('semantic-scan-progress-bar-container');
+    const fill = document.getElementById('semantic-scan-progress-fill');
+    const pctSpan = document.getElementById('semantic-scan-progress-percent');
+    const curFileSpan = document.getElementById('semantic-scan-current-file');
+    const statusText = document.getElementById('semantic-scan-status-text');
+
+    if (data.status === 'indexing') {
+      if (container) container.style.display = 'block';
+      const pct = data.total_files > 0 ? Math.round((data.indexed_files / data.total_files) * 100) : 0;
+      if (fill) fill.style.width = pct + '%';
+      if (pctSpan) pctSpan.textContent = pct + '%';
+      if (curFileSpan) curFileSpan.textContent = `Indexing: ${data.current_file || 'Processing...'} (${data.indexed_files}/${data.total_files})`;
+      if (statusText) statusText.textContent = `Generating EmbeddingGemma 2 Vectors (${data.embeddings_generated} created)...`;
+      if (!semanticIndexPollingTimer) {
+        pollSemanticIndexStatus();
+      }
+    } else if (data.status === 'error') {
+      if (container) container.style.display = 'none';
+      if (data.error && window._lastSemanticErrorShown !== data.error) {
+        showToast('Semantic indexing error: ' + data.error, 'error');
+        window._lastSemanticErrorShown = data.error;
+      }
+      if (semanticIndexPollingTimer) {
+        clearInterval(semanticIndexPollingTimer);
+        semanticIndexPollingTimer = null;
+      }
+    } else {
+      if (container) container.style.display = 'none';
+      if (semanticIndexPollingTimer) {
+        clearInterval(semanticIndexPollingTimer);
+        semanticIndexPollingTimer = null;
+      }
+    }
+  } catch (err) {
+    console.debug('Semantic status check error:', err);
+  }
+}
+
+function pollSemanticIndexStatus() {
+  if (semanticIndexPollingTimer) clearInterval(semanticIndexPollingTimer);
+  semanticIndexPollingTimer = setInterval(() => {
+    checkSemanticIndexingStatus();
+  }, 1500);
+}
+
+// Initialize Semantic AI listeners on page ready
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', setupSemanticEventListeners);
+} else {
+  setupSemanticEventListeners();
 }
 
 

@@ -8,22 +8,28 @@ from pathlib import Path
 from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Request, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 import psutil
 from PIL import Image
 
 from src.config import (
-    BASE_DIR, THUMBNAILS_DIR, FACES_DIR, PERFORMANCE_MODES, DEFAULT_PORT, DEFAULT_HOST,
-    RAW_EXTS, PHOTO_EXTS, VIDEO_EXTS
+    BASE_DIR, DATA_DIR, THUMBNAILS_DIR, FACES_DIR, PERFORMANCE_MODES, DEFAULT_PORT, DEFAULT_HOST,
+    RAW_EXTS, PHOTO_EXTS, VIDEO_EXTS, ALL_MEDIA_EXTS
 )
 from src.core.db import get_db, init_db, db_transaction
 from src.core.models import (
     SourceCreate, SourceExclusionsUpdate, SourceUpdate, CullingAction, TranscodeRequest,
     OrganizeRule, FileTagsUpdate, FileNotesUpdate, BatchTagAction,
-    FaceScanRequest, PersonRenameRequest, PersonMergeRequest, FaceAssignRequest
+    FaceScanRequest, PersonRenameRequest, PersonMergeRequest, FaceAssignRequest,
+    SemanticSearchRequest, SemanticSimilarRequest, ScriptMatchRequest, SemanticIndexRequest
 )
 from src.analyzer.face_engine import face_engine
+try:
+    from src.analyzer.semantic_engine import semantic_engine
+except Exception as _sem_err:
+    semantic_engine = None
 from src.core.tag_manager import TagManager
 from src.core.logger import get_logger, LOG_FILE, LOGS_DIR
 from src.core.session import get_session_state, save_session_state, record_last_task
@@ -55,12 +61,52 @@ logger = get_logger("api")
 app = FastAPI(title="Focusloop Labs Backend", version="2.2.0")
 
 app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=["127.0.0.1", "localhost", "testserver"]
+)
+
+app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://127.0.0.1:8765",
+        "http://localhost:8765",
+        "http://127.0.0.1",
+        "http://localhost",
+        "app://focusloop",
+    ],
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
+
+def is_allowed_path(p: Path) -> bool:
+    """Verifies that a target path resolves inside registered library sources, DATA_DIR, UI assets, or is an indexed file."""
+    try:
+        resolved = p.resolve()
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute("SELECT path, alternate_paths FROM sources")
+        allowed_roots = [DATA_DIR.resolve(), BASE_DIR.resolve() / "ui", BASE_DIR.resolve() / "tests"]
+        for row in cursor.fetchall():
+            if row["path"]:
+                allowed_roots.append(Path(row["path"]).resolve())
+            if row["alternate_paths"]:
+                try:
+                    import json
+                    for alt in json.loads(row["alternate_paths"] or "[]"):
+                        if alt:
+                            allowed_roots.append(Path(alt).resolve())
+                except Exception:
+                    pass
+        for root in allowed_roots:
+            if resolved == root or root in resolved.parents:
+                return True
+        cursor.execute("SELECT id FROM files WHERE abs_path = ?", (str(resolved),))
+        if cursor.fetchone():
+            return True
+        return False
+    except Exception:
+        return False
 
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
@@ -1058,11 +1104,14 @@ def get_thumbnail_by_path(path: str):
     if not path:
         raise HTTPException(status_code=400, detail="Path parameter required")
 
-    p = Path(path)
+    p = Path(path).resolve()
     if not p.is_file():
         raise HTTPException(status_code=404, detail="File not found on disk")
 
-    cache_key = hashlib.md5(str(p.resolve()).encode("utf-8")).hexdigest()
+    if not is_allowed_path(p):
+        raise HTTPException(status_code=403, detail="Access denied: path is outside registered sources")
+
+    cache_key = hashlib.md5(str(p).encode("utf-8")).hexdigest()
     thumb_path = THUMBNAILS_DIR / f"thumb_path_{cache_key}.jpg"
     if thumb_path.is_file():
         return FileResponse(str(thumb_path), media_type="image/jpeg", headers=THUMB_CACHE_HEADERS)
@@ -1083,6 +1132,12 @@ def get_thumbnail_by_path(path: str):
         return FileResponse(str(thumb_path), media_type="image/jpeg", headers=THUMB_CACHE_HEADERS)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to generate thumbnail: {e}")
+    finally:
+        if hasattr(img, "close"):
+            try:
+                img.close()
+            except Exception:
+                pass
 
 @app.get("/api/preview_by_path")
 def get_preview_by_path(path: str, max_dim: int = 1600):
@@ -1090,11 +1145,14 @@ def get_preview_by_path(path: str, max_dim: int = 1600):
     if not path:
         raise HTTPException(status_code=400, detail="Path parameter required")
 
-    p = Path(path)
+    p = Path(path).resolve()
     if not p.is_file():
         raise HTTPException(status_code=404, detail="File not found on disk")
 
-    cache_key = hashlib.md5(f"{str(p.resolve())}_{max_dim}".encode("utf-8")).hexdigest()
+    if not is_allowed_path(p):
+        raise HTTPException(status_code=403, detail="Access denied: path is outside registered sources")
+
+    cache_key = hashlib.md5(f"{str(p)}_{max_dim}".encode("utf-8")).hexdigest()
     prev_path = THUMBNAILS_DIR / f"prev_path_{cache_key}.jpg"
     if prev_path.is_file():
         return FileResponse(str(prev_path), media_type="image/jpeg", headers=THUMB_CACHE_HEADERS)
@@ -1116,6 +1174,12 @@ def get_preview_by_path(path: str, max_dim: int = 1600):
         return FileResponse(str(prev_path), media_type="image/jpeg", headers=THUMB_CACHE_HEADERS)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to generate preview: {e}")
+    finally:
+        if hasattr(img, "close"):
+            try:
+                img.close()
+            except Exception:
+                pass
 
 # ----------------- FILE SYSTEM REVEAL / OPEN -----------------
 
@@ -1130,38 +1194,70 @@ def open_file_location(payload: Dict[str, Any]):
     target_path = payload.get("path")
     open_folder = payload.get("open_folder", False)
 
+    conn = get_db()
+    cursor = conn.cursor()
+
     if file_id and not target_path:
-        conn = get_db()
-        cursor = conn.cursor()
         cursor.execute("SELECT abs_path FROM files WHERE id = ?", (file_id,))
         row = cursor.fetchone()
-        if row:
+        if row and row["abs_path"]:
             target_path = row["abs_path"]
 
-    if not target_path:
+    if not target_path and not file_id:
         raise HTTPException(status_code=400, detail="No file path or file_id specified")
 
-    p = Path(target_path).resolve()
+    # If file_id is provided and target_path is not found on disk, attempt mount resolution
+    p = Path(target_path).resolve() if target_path else None
+    if (not p or not p.exists()) and file_id:
+        cursor.execute("""
+            SELECT f.abs_path, f.rel_path, f.source_id, s.path as source_path, s.alternate_paths
+            FROM files f
+            LEFT JOIN sources s ON f.source_id = s.id
+            WHERE f.id = ?
+        """, (file_id,))
+        row = cursor.fetchone()
+        if row:
+            db_abs = Path(row["abs_path"]).resolve() if row["abs_path"] else None
+            if db_abs and db_abs.exists():
+                p = db_abs
+            elif row["source_path"] and row["rel_path"]:
+                cand = (Path(row["source_path"]) / row["rel_path"]).resolve()
+                if cand.exists():
+                    p = cand
+            if (not p or not p.exists()) and row["alternate_paths"] and row["rel_path"]:
+                try:
+                    import json
+                    alts = json.loads(row["alternate_paths"] or "[]")
+                    for alt in alts:
+                        cand = (Path(alt) / row["rel_path"]).resolve()
+                        if cand.exists():
+                            p = cand
+                            break
+                except Exception:
+                    pass
+
+    if not p:
+        raise HTTPException(status_code=404, detail="File path could not be resolved")
 
     try:
         if sys.platform == "win32":
             if open_folder or p.is_dir():
                 folder_to_open = p if p.is_dir() else p.parent
                 if folder_to_open.exists():
-                    subprocess.Popen(f'explorer.exe "{str(folder_to_open)}"')
+                    subprocess.Popen(["explorer.exe", str(folder_to_open)])
                     return {"status": "ok", "opened": str(folder_to_open), "mode": "folder"}
                 else:
-                    raise HTTPException(status_code=404, detail=f"Folder not found: {folder_to_open}")
+                    raise HTTPException(status_code=404, detail=f"Folder not found: {folder_to_open} (Drive may be offline)")
             else:
                 if p.exists():
                     # explorer.exe /select,"C:\path\to\file" highlights the file
-                    subprocess.Popen(f'explorer.exe /select,"{str(p)}"')
+                    subprocess.Popen(["explorer.exe", f"/select,{str(p)}"])
                     return {"status": "ok", "opened": str(p), "mode": "file_select"}
                 elif p.parent.exists():
-                    subprocess.Popen(f'explorer.exe "{str(p.parent)}"')
+                    subprocess.Popen(["explorer.exe", str(p.parent)])
                     return {"status": "ok", "opened": str(p.parent), "mode": "parent_folder"}
                 else:
-                    raise HTTPException(status_code=404, detail=f"File not found: {p}")
+                    raise HTTPException(status_code=404, detail=f"File not accessible on disk (Drive may be offline or unmounted): {p.name}")
         elif sys.platform == "darwin":
             if open_folder or p.is_dir():
                 folder = p if p.is_dir() else p.parent
@@ -1212,6 +1308,11 @@ def get_all_tags():
 
 @app.get("/api/tags/folders")
 def get_tags_folders(source_id: Optional[int] = None):
+    return {"folders": TagManager.get_distinct_folders(source_id=source_id)}
+
+@app.get("/api/semantic/folders")
+@app.get("/api/proofing/folders")
+def get_semantic_and_proofing_folders(source_id: Optional[int] = None):
     return {"folders": TagManager.get_distinct_folders(source_id=source_id)}
 
 @app.post("/api/tags/update")
@@ -1290,6 +1391,13 @@ def open_file_in_system(payload: Dict[str, Any]):
     p = Path(target_path).resolve()
     if not p.exists():
         raise HTTPException(status_code=404, detail=f"File not found on disk: {p}")
+
+    # Security check: Ensure file is an allowed media format and inside registered library or DB
+    if p.suffix.lower() not in ALL_MEDIA_EXTS:
+        raise HTTPException(status_code=403, detail="Launching non-media or executable files is prohibited")
+
+    if not is_allowed_path(p):
+        raise HTTPException(status_code=403, detail="Access denied: path is outside registered sources")
 
     try:
         if sys.platform == "win32":
@@ -2052,6 +2160,127 @@ def api_get_face_thumbnail(face_id: int):
     if not thumb_path.exists():
         raise HTTPException(status_code=404, detail="Face thumbnail not found")
     return FileResponse(str(thumb_path), media_type="image/jpeg")
+
+# ----------------- SEMANTIC AI ENGINE (EMBEDDING GEMMA 2) -----------------
+
+def check_semantic_available():
+    if semantic_engine is None:
+        raise HTTPException(status_code=503, detail="Semantic AI engine is unavailable on this system")
+
+@app.get("/api/semantic/search")
+def api_semantic_search(
+    q: str = Query(..., description="Natural language search query"),
+    source_id: Optional[int] = Query(None),
+    folder: Optional[str] = Query(None),
+    media_type: str = Query("all"),
+    modality: str = Query("all"),
+    limit: int = Query(50),
+    min_score: float = Query(0.20)
+):
+    """Zero-shot cross-modal semantic search using EmbeddingGemma 2."""
+    check_semantic_available()
+    try:
+        results = semantic_engine.search(
+            query=q,
+            source_id=source_id,
+            folder_filter=folder,
+            media_type=media_type,
+            modality=modality,
+            limit=limit,
+            min_score=min_score
+        )
+        return {"query": q, "count": len(results), "results": results}
+    except Exception as e:
+        logger.error(f"Semantic search failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/semantic/similar")
+def api_semantic_similar(req: SemanticSimilarRequest):
+    """Reverse visual search ('Find More Like This') based on visual embeddings."""
+    check_semantic_available()
+    try:
+        results = semantic_engine.find_similar(
+            file_id=req.file_id,
+            source_id=req.source_id,
+            folder_filter=req.folder,
+            limit=req.limit,
+            min_score=req.min_score
+        )
+        return {"file_id": req.file_id, "count": len(results), "results": results}
+    except Exception as e:
+        logger.error(f"Similar search failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/semantic/script_match")
+def api_semantic_script_match(req: ScriptMatchRequest):
+    """Script-to-B-Roll Storyboard Matcher: splits script into beats and suggests clips."""
+    check_semantic_available()
+    try:
+        beats = semantic_engine.match_script_to_broll(
+            script_text=req.script_text,
+            source_id=req.source_id,
+            folder_filter=req.folder,
+            limit_per_beat=req.limit_per_beat,
+            min_score=req.min_score
+        )
+        return {"beats_count": len(beats), "beats": beats}
+    except Exception as e:
+        logger.error(f"Script match failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/semantic/index_scan")
+def api_semantic_index_scan(req: SemanticIndexRequest):
+    """Trigger background indexing of unscanned media files into EmbeddingGemma 2 vectors."""
+    check_semantic_available()
+    started = semantic_engine.start_background_scan(
+        source_id=req.source_id,
+        folder_filter=req.folder,
+        media_type=req.media_type,
+        force_rescan=req.force_rescan,
+        step_sec=req.keyframe_step_sec
+    )
+    if not started:
+        return {"status": "already_running", "message": "A scan is already in progress"}
+    return {"status": "started", "message": "Semantic indexing started in background"}
+
+@app.get("/api/semantic/status")
+def api_semantic_status():
+    """Get current background semantic indexing status and progress."""
+    check_semantic_available()
+    return semantic_engine.current_scan_progress
+
+@app.post("/api/semantic/scan/pause")
+def api_semantic_pause():
+    check_semantic_available()
+    semantic_engine.pause_scan()
+    return {"status": "paused"}
+
+@app.post("/api/semantic/scan/resume")
+def api_semantic_resume():
+    check_semantic_available()
+    semantic_engine.resume_scan()
+    return {"status": "resumed"}
+
+@app.post("/api/semantic/scan/stop")
+def api_semantic_stop():
+    check_semantic_available()
+    semantic_engine.stop_scan()
+    return {"status": "stopping"}
+
+@app.get("/api/semantic/duplicates")
+def api_semantic_duplicates(
+    source_id: Optional[int] = Query(None),
+    folder: Optional[str] = Query(None),
+    threshold: float = Query(0.88)
+):
+    """Semantic clustering to detect visual duplicates and redundant setups."""
+    check_semantic_available()
+    clusters = semantic_engine.find_semantic_duplicates(
+        source_id=source_id,
+        folder_filter=folder,
+        similarity_threshold=threshold
+    )
+    return {"clusters_count": len(clusters), "clusters": clusters}
 
 # Serve Frontend static assets
 UI_DIR = BASE_DIR / "ui"

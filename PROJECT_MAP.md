@@ -2,27 +2,24 @@
 
 ## Stack
 - **Backend**: Python 3.11, FastAPI, SQLite (WAL mode).
-- **Imaging & AI**: FFmpeg (NVENC RTX 3060), OpenCV (YuNet/SFace), Pillow, rawpy / exifread.
+- **Imaging & AI**: Google EmbeddingGemma 2 (BF16 RTX 3060 CUDA, 256-d MRL), FFmpeg NVENC, OpenCV (YuNet/SFace), Pillow, rawpy / exifread.
 - **UI**: Native Desktop App (PyWebView + WebView2), Focusloop Studio dark dashboard.
 
 ## Architecture Map
-- `src/core/`: `db.py` (WAL SQLite, people, faces, notes), `tag_manager.py`, `logger.py`, `session.py`.
+- `src/core/`: `db.py` (WAL SQLite, media_embeddings, faces, notes), `models.py`, `tag_manager.py`, `logger.py`, `session.py`.
 - `src/scanner/`: `indexer.py` (crawler), `volume.py` (UUID & mount aliasing), `meta_extractor.py`.
-- `src/analyzer/`: `culler.py`, `deduper.py`, `face_engine.py` (face detection, recognition, clustering).
+- `src/analyzer/`: `semantic_engine.py` (EmbeddingGemma 2, MRL, cross-modal search, script matcher), `culler.py`, `deduper.py`, `face_engine.py`.
 - `src/sync/`: `doctor.py` (Backup Doctor & Mirror Repair), `tracker.py` (SSD space reclaim).
-- `src/transcoder/`: `engine.py` (batch H.265 NVENC, individual job resume/pause/restart/remove).
+- `src/transcoder/`: `engine.py` (batch H.265 NVENC, job controls).
 - `src/organizer/`: `manager.py` (trash, moves, sidecar bundling).
 - `src/proofing/`: `watermarker.py`, `contact_sheet.py`, `presets.py`.
-- `src/api/server.py`: REST API (mounts, stats, transcode controls, face catalog, sync doctor).
+- `src/api/server.py`: REST API (semantic search, script matcher, similar, transcode, faces, sync doctor).
 - `ui/`: Dark dashboard (`index.html`, `js/app.js`, `css/app.css`).
 
 ## Recent Changes
-- Released **v2.3.7** Strict Drive & Folder Scoping for Face Engine:
-  - Scoped face browsing, face scanning, filename lookup, target hunting, and profile modals to selected drive and folder.
-  - Added Windows backslash-normalized SQL matching (`_build_folder_sql`) supporting both relative and absolute paths.
-  - Scoped avatar thumbnails and appearance counts to active scope, preventing cross-drive avatar bleeding.
-  - Added dynamic folder dropdowns to toolbar (`#sel-faces-folder`) and scan modal (`#modal-scan-folder`).
-- 59/59 unit tests passing.
+- Fixed critical D1 reclaim bug in `tracker.py` (enforcing different online source, disk presence, hash check, and batch exclusion).
+- Closed S1-S4 security holes in `server.py` (removed wildcard CORS, added TrustedHostMiddleware, restricted open-system/thumbnails, sanitized explorer args).
+- Added SQLite composite indexes, properly scoped write locks, and tracked `semantic_engine.py` with 503 fallback (74/74 unit tests passing).
 
 ## Active Objective
-- Scoped Face Engine features verified live in Focusloop Studio dashboard.
+- Execute Phase 3 & 4: Implement incremental rescan (check size/mtime before hashing/ffprobe) and vectorized face centroid matching with unassigned face pool.

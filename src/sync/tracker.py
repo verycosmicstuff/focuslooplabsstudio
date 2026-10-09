@@ -81,6 +81,7 @@ class SyncTracker:
         reclaimed_count = 0
         reclaimed_bytes = 0
         errors = []
+        batch_ids = set(file_ids)
 
         for fid in file_ids:
             cursor.execute("SELECT id, abs_path, size_bytes, fast_hash, full_hash, source_id FROM files WHERE id = ?", (fid,))
@@ -91,16 +92,55 @@ class SyncTracker:
             fpath = Path(row["abs_path"])
             fhash = row["fast_hash"]
             size = row["size_bytes"]
+            source_id = row["source_id"]
 
-            # Cryptographic double-check: verify another active file with same hash exists on a different source
+            if not fhash or size is None:
+                errors.append(f"Skipping {fpath.name}: File has no recorded hash or size")
+                continue
+
+            # Cryptographic double-check: verify another active file with same hash exists on a DIFFERENT, ONLINE source
             cursor.execute("""
-                SELECT abs_path FROM files
-                WHERE fast_hash = ? AND size_bytes = ? AND id != ? AND status = 'active'
-            """, (fhash, size, fid))
-            backup_match = cursor.fetchone()
+                SELECT f.id, f.abs_path, f.source_id, f.full_hash, s.is_online
+                FROM files f
+                JOIN sources s ON f.source_id = s.id
+                WHERE f.fast_hash = ? AND f.size_bytes = ? AND f.source_id != ? AND f.id != ? 
+                  AND f.status = 'active' AND s.is_online = 1
+            """, (fhash, size, source_id, fid))
+            candidate_rows = cursor.fetchall()
 
-            if not backup_match:
-                errors.append(f"Skipping {fpath.name}: No verified backup copy found!")
+            verified_candidate = None
+            for cand in candidate_rows:
+                # Must not be selected in the same batch to be purged
+                if cand["id"] in batch_ids:
+                    continue
+                cand_path = Path(cand["abs_path"])
+                # Must physically exist on disk right now
+                if not cand_path.is_file():
+                    continue
+                try:
+                    if cand_path.stat().st_size != size:
+                        continue
+                except OSError:
+                    continue
+
+                # Hash integrity check
+                cand_full = cand["full_hash"]
+                src_full = row["full_hash"]
+                if cand_full and src_full:
+                    if cand_full != src_full:
+                        continue
+                elif size < 256 * 1024 * 1024:
+                    from src.scanner.indexer import compute_full_hash
+                    src_full = src_full or compute_full_hash(str(fpath))
+                    cand_full = cand_full or compute_full_hash(str(cand_path))
+                    if src_full and cand_full and src_full != cand_full:
+                        continue
+
+                verified_candidate = cand
+                break
+
+            if not verified_candidate:
+                errors.append(f"Skipping {fpath.name}: No verified backup copy found on a separate online drive!")
                 continue
 
             # File is verified safe to purge

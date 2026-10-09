@@ -61,6 +61,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
         People & Faces
       </div>
+      <div class="nav-item" data-tab="semantic">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
+        Semantic AI & B-Roll
+      </div>
     </nav>
 
     <!-- Processing Speed Box -->
@@ -1316,6 +1320,110 @@
             The AI engine runs 100% locally on your computer with your GPU to detect, group, and let you name people.
           </p>
           <button id="btn-empty-start-face-scan" class="btn btn-primary">🔍 Start Face Scan</button>
+        </div>
+      </section>
+
+      <!-- 9. AI SEMANTIC SEARCH & B-ROLL TAB -->
+      <section id="tab-semantic" class="tab-panel">
+        <!-- Sub-tabs: Semantic Search vs Script B-Roll Storyboard vs Duplicate Clusters -->
+        <div style="display: flex; gap: 10px; margin-bottom: 16px; border-bottom: 1px solid var(--border-color); padding-bottom: 10px;">
+          <button id="subtab-btn-semantic-search" class="btn btn-primary btn-sm" style="font-weight: 600;">🔍 Natural Language Media Search</button>
+          <button id="subtab-btn-script-matcher" class="btn btn-secondary btn-sm" style="font-weight: 600;">🎬 Script-to-B-Roll Storyboard</button>
+          <button id="subtab-btn-semantic-duplicates" class="btn btn-secondary btn-sm" style="font-weight: 600;">🧩 Semantic Duplicate Clusters</button>
+        </div>
+
+        <!-- Scope & Action Toolbar -->
+        <div class="toolbar" style="flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;">
+          <div class="toolbar-group" style="flex-wrap: wrap; gap: 8px; align-items: center;">
+            <!-- Drive / Scope -->
+            <div style="display: flex; align-items: center; gap: 5px;">
+              <label style="font-size: 12px; color: var(--text-muted); font-weight: 600;">Drive / Scope:</label>
+              <select id="sel-semantic-source" style="background: var(--bg-card); color: #fff; border: 1px solid var(--border-color); padding: 5px 8px; border-radius: 6px; font-size: 12px; max-width: 200px;">
+                <option value="">🌐 Whole Collection (All Drives)</option>
+              </select>
+            </div>
+            <!-- Folder filter -->
+            <div id="wrapper-semantic-folder" style="display: none; align-items: center; gap: 5px;">
+              <label style="font-size: 12px; color: var(--text-muted); font-weight: 600;">Folder:</label>
+              <select id="sel-semantic-folder" style="background: var(--bg-card); color: #fff; border: 1px solid var(--border-color); padding: 5px 8px; border-radius: 6px; font-size: 12px; max-width: 220px;">
+                <option value="">📁 Entire Drive (All Folders)</option>
+              </select>
+            </div>
+            <!-- Media Type -->
+            <div style="display: flex; align-items: center; gap: 5px;">
+              <label style="font-size: 12px; color: var(--text-muted); font-weight: 600;">Type:</label>
+              <select id="sel-semantic-media-type" style="background: var(--bg-card); color: #fff; border: 1px solid var(--border-color); padding: 5px 8px; border-radius: 6px; font-size: 12px;">
+                <option value="all">All Media</option>
+                <option value="video">Videos Only</option>
+                <option value="photo">Photos Only</option>
+              </select>
+            </div>
+          </div>
+          <!-- Indexing & Progress Toolbar Group -->
+          <div class="toolbar-group" style="gap: 8px; align-items: center;">
+            <span id="semantic-index-status-pill" class="badge" style="background: rgba(30, 41, 59, 0.8); border: 1px solid var(--border-color); font-size: 11px;">Model: EmbeddingGemma 2 (BF16)</span>
+            <button id="btn-start-semantic-index" class="btn btn-secondary btn-sm" title="Index library media files into semantic vectors">⚡ Index Media Library</button>
+          </div>
+        </div>
+
+        <!-- Progress Bar for Indexing -->
+        <div id="semantic-scan-progress-bar-container" style="display: none; margin-top: 10px; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 8px; padding: 12px;">
+          <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px;">
+            <span id="semantic-scan-status-text" style="color: var(--accent-cyan); font-weight: 600;">Embedding Media Files...</span>
+            <span id="semantic-scan-progress-percent" style="font-weight: 700;">0%</span>
+          </div>
+          <div style="width: 100%; height: 8px; background: rgba(255,255,255,0.1); border-radius: 4px; overflow: hidden;">
+            <div id="semantic-scan-progress-fill" style="width: 0%; height: 100%; background: linear-gradient(90deg, var(--accent-cyan), #3b82f6); transition: width 0.3s;"></div>
+          </div>
+          <div style="display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted); margin-top: 6px;">
+            <span id="semantic-scan-current-file">Preparing...</span>
+            <button id="btn-cancel-semantic-index" class="btn btn-secondary btn-sm" style="padding: 2px 8px; font-size: 10px;">Stop Indexing</button>
+          </div>
+        </div>
+
+        <!-- 1. NATURAL LANGUAGE SEARCH VIEW -->
+        <div id="view-semantic-search" style="margin-top: 16px;">
+          <div style="display: flex; gap: 8px; margin-bottom: 16px;">
+            <input type="text" id="input-semantic-query" placeholder="Describe scene, lighting, action, mood (e.g. 'golden hour drone shot over forest', 'barista pouring espresso', 'rain reflection on neon street')..." style="flex: 1; background: var(--bg-card); color: #fff; border: 1px solid var(--border-color); padding: 10px 14px; border-radius: 8px; font-size: 14px;">
+            <button id="btn-do-semantic-search" class="btn btn-primary" style="padding: 0 20px; font-weight: 600;">Search Library</button>
+          </div>
+
+          <!-- Semantic Search Results Grid -->
+          <div id="semantic-results-summary" style="font-size: 13px; color: var(--text-muted); margin-bottom: 10px; display: none;"></div>
+          <div id="semantic-results-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px;"></div>
+          <div id="semantic-empty-state" style="text-align: center; padding: 50px 20px; color: var(--text-muted);">
+            <div style="font-size: 36px; margin-bottom: 10px;">✨</div>
+            <h4 style="font-size: 15px; color: #fff; margin-bottom: 6px;">Zero-Shot Cross-Modal Search</h4>
+            <p style="font-size: 13px; max-width: 480px; margin: 0 auto;">Type any natural language description to locate matching shots, b-roll takes, or photos across your connected and offline storage drives.</p>
+          </div>
+        </div>
+
+        <!-- 2. SCRIPT-TO-B-ROLL STORYBOARD VIEW -->
+        <div id="view-script-matcher" style="margin-top: 16px; display: none;">
+          <div style="background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 8px; padding: 16px; margin-bottom: 16px;">
+            <h4 style="font-size: 14px; font-weight: 600; margin-bottom: 8px; color: var(--accent-cyan);">Script & Narration Input</h4>
+            <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 10px;">Paste your voiceover script or screenplay beats. Focusloop will segment each sentence and automatically pull matching b-roll candidates with timecodes from your archive.</p>
+            <textarea id="textarea-script-text" rows="4" placeholder="Paste your script here...&#10;Example:&#10;The city awakens in soft morning fog.&#10;A commuter dashes into the subway station.&#10;Steam rises from fresh coffee at a sidewalk cafe." style="width: 100%; background: rgba(15,23,42,0.6); color: #fff; border: 1px solid var(--border-color); border-radius: 6px; padding: 10px; font-size: 13px; line-height: 1.5; resize: vertical;"></textarea>
+            <div style="display: flex; justify-content: flex-end; margin-top: 10px;">
+              <button id="btn-run-script-match" class="btn btn-primary btn-sm" style="font-weight: 600;">🎬 Match B-Roll Timeline Beats</button>
+            </div>
+          </div>
+
+          <div id="script-storyboard-container" style="display: flex; flex-direction: column; gap: 14px;"></div>
+        </div>
+
+        <!-- 3. SEMANTIC DUPLICATE CLUSTERS VIEW -->
+        <div id="view-semantic-duplicates" style="margin-top: 16px; display: none;">
+          <div style="background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 8px; padding: 16px; margin-bottom: 16px;">
+            <div style="display: flex; justify-content: space-between; align-items: center;">
+              <div>
+                <h4 style="font-size: 14px; font-weight: 600; color: #fff;">Visual & Setup Duplicate Clusters</h4>
+                <p style="font-size: 12px; color: var(--text-muted); margin: 0;">Detects identical framing, redundant poses, and duplicate takes using visual embeddings.</p>
+              </div>
+              <button id="btn-scan-semantic-duplicates" class="btn btn-secondary btn-sm" style="font-weight: 600;">Scan Semantic Clusters</button>
+            </div>
+          </div>
+          <div id="semantic-duplicates-container"></div>
         </div>
       </section>
     </div>

@@ -45,7 +45,7 @@ def init_db():
         conn = get_db()
         cursor = conn.cursor()
 
-    cursor.executescript("""
+        cursor.executescript("""
     CREATE TABLE IF NOT EXISTS sources (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         path TEXT UNIQUE NOT NULL,
@@ -82,6 +82,9 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_files_pair_id ON files(pair_id);
     CREATE INDEX IF NOT EXISTS idx_files_media_type ON files(media_type);
     CREATE INDEX IF NOT EXISTS idx_files_source ON files(source_id);
+    CREATE INDEX IF NOT EXISTS idx_files_source_rel ON files(source_id, rel_path);
+    CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
+    CREATE INDEX IF NOT EXISTS idx_files_hash_size ON files(fast_hash, size_bytes);
 
     CREATE TABLE IF NOT EXISTS media_meta (
         file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
@@ -198,20 +201,33 @@ def init_db():
 
     CREATE INDEX IF NOT EXISTS idx_face_detections_file ON face_detections(file_id);
     CREATE INDEX IF NOT EXISTS idx_face_detections_person ON face_detections(person_id);
+    CREATE INDEX IF NOT EXISTS idx_faces_person_file ON face_detections(person_id, file_id);
+
+    CREATE TABLE IF NOT EXISTS media_embeddings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        modality TEXT NOT NULL, -- 'vision_frame', 'audio_track', 'text_note'
+        timestamp_sec REAL DEFAULT 0.0,
+        mrl_dim INTEGER DEFAULT 256,
+        embedding BLOB NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_embeddings_file ON media_embeddings(file_id);
+    CREATE INDEX IF NOT EXISTS idx_embeddings_modality ON media_embeddings(modality);
     """)
 
-    # Column migration: ensure excluded_paths, volume_uuid, and alternate_paths exist in sources
-    cursor.execute("PRAGMA table_info(sources)")
-    cols = [r["name"] for r in cursor.fetchall()]
-    if "excluded_paths" not in cols:
-        cursor.execute("ALTER TABLE sources ADD COLUMN excluded_paths TEXT DEFAULT '[]'")
-    if "volume_uuid" not in cols:
-        cursor.execute("ALTER TABLE sources ADD COLUMN volume_uuid TEXT")
-    if "alternate_paths" not in cols:
-        cursor.execute("ALTER TABLE sources ADD COLUMN alternate_paths TEXT DEFAULT '[]'")
+        # Column migration: ensure excluded_paths, volume_uuid, and alternate_paths exist in sources
+        cursor.execute("PRAGMA table_info(sources)")
+        cols = [r["name"] for r in cursor.fetchall()]
+        if "excluded_paths" not in cols:
+            cursor.execute("ALTER TABLE sources ADD COLUMN excluded_paths TEXT DEFAULT '[]'")
+        if "volume_uuid" not in cols:
+            cursor.execute("ALTER TABLE sources ADD COLUMN volume_uuid TEXT")
+        if "alternate_paths" not in cols:
+            cursor.execute("ALTER TABLE sources ADD COLUMN alternate_paths TEXT DEFAULT '[]'")
 
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_sources_volume_uuid ON sources(volume_uuid)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_sources_volume_uuid ON sources(volume_uuid)")
 
-    conn.commit()
+        conn.commit()
 
-init_db()
