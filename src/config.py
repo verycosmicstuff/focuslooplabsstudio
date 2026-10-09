@@ -78,6 +78,66 @@ FACES_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR = DATA_DIR / "models"
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
+def shard_path(base: Path, key: int | str, ext: str = ".jpg") -> Path:
+    """
+    Shards cache paths into a 2-level directory hierarchy to avoid
+    filesystem performance degradation on large media libraries:
+    base / xx / yy / zzzzzzzz.ext (e.g. thumbnails/57/34/00123457.jpg)
+    """
+    key_str = str(key)
+    stem = Path(key_str).stem
+    if stem.isdigit():
+        s = f"{int(stem):08d}"
+    else:
+        s = stem
+    if ext and not ext.startswith("."):
+        ext = f".{ext}"
+    if len(s) >= 4:
+        return base / s[-2:] / s[-4:-2] / f"{s}{ext}"
+    return base / s[:2] / f"{s}{ext}"
+
+def resolve_cache_path(base: Path, key: int | str, preferred_ext: str = ".jpg") -> Path:
+    """
+    Resolves the cache file path for a given key.
+    1. Checks sharded path with preferred_ext.
+    2. Checks sharded path with alternate common extension (.webp, .jpg).
+    3. Checks flat path in base directory. If found in flat path, lazily migrates
+       it into the sharded hierarchy.
+    4. If not found, returns the sharded destination path with preferred_ext.
+    """
+    if preferred_ext and not preferred_ext.startswith("."):
+        preferred_ext = f".{preferred_ext}"
+    alt_ext = ".webp" if preferred_ext.lower() == ".jpg" else ".jpg"
+
+    sharded_pref = shard_path(base, key, preferred_ext)
+    if sharded_pref.is_file():
+        return sharded_pref
+
+    sharded_alt = shard_path(base, key, alt_ext)
+    if sharded_alt.is_file():
+        return sharded_alt
+
+    # Check flat paths in base
+    key_str = str(key)
+    flat_candidates = [
+        base / f"{key_str}{preferred_ext}",
+        base / f"{key_str}{alt_ext}",
+        base / key_str,
+    ]
+    for flat_p in flat_candidates:
+        if flat_p.is_file():
+            # Lazy migration: move into sharded path
+            dest = shard_path(base, key, flat_p.suffix or preferred_ext)
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(flat_p), str(dest))
+                return dest
+            except Exception:
+                return flat_p
+
+    return sharded_pref
+
+
 # Media format groups
 RAW_EXTS = {".raf", ".dng", ".cr2", ".cr3", ".arw", ".nef", ".rw2", ".orf"}
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tiff", ".tif", ".heic"}

@@ -13,8 +13,10 @@ import numpy as np
 import base64
 from PIL import Image, ImageOps
 
+import src.config
 from src.config import (
-    BASE_DIR, DATA_DIR, FACES_DIR, MODELS_DIR, PHOTO_EXTS, VIDEO_EXTS, RAW_EXTS
+    BASE_DIR, DATA_DIR, FACES_DIR, MODELS_DIR, PHOTO_EXTS, VIDEO_EXTS, RAW_EXTS,
+    shard_path, resolve_cache_path
 )
 from src.core.db import get_db, db_transaction
 from src.core.logger import get_logger
@@ -471,34 +473,36 @@ class FaceEngine:
                 ))
                 face_id = cursor.lastrowid
 
-                # Save face crop image to FACES_DIR / {face_id}.jpg
+                # Save face crop image to sharded FACES_DIR as 112px WebP quality 80
                 crop_img = det.get("crop")
                 if crop_img is not None and crop_img.size > 0:
-                    crop_filename = f"{face_id}.jpg"
-                    crop_full_path = FACES_DIR / crop_filename
+                    crop_full_path = shard_path(src.config.FACES_DIR, face_id, ".webp")
                     try:
                         ch, cw = crop_img.shape[:2]
-                        if max(cw, ch) > 240:
-                            sc = 240.0 / max(cw, ch)
+                        if max(cw, ch) > 112:
+                            sc = 112.0 / max(cw, ch)
                             crop_img = cv2.resize(crop_img, (max(1, int(cw * sc)), max(1, int(ch * sc))), interpolation=cv2.INTER_AREA)
-                        cv2.imwrite(str(crop_full_path), crop_img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+                        crop_full_path.parent.mkdir(parents=True, exist_ok=True)
+                        cv2.imwrite(str(crop_full_path), crop_img, [int(cv2.IMWRITE_WEBP_QUALITY), 80])
+                        crop_filename = f"{face_id}.webp"
                         cursor.execute("UPDATE face_detections SET thumbnail_path = ? WHERE id = ?", (crop_filename, face_id))
                     except Exception as e:
                         logger.warning(f"Could not save face crop {crop_full_path}: {e}")
 
-                # If person doesn't have an avatar yet, set this face as avatar
-                cursor.execute("""
-                    UPDATE people SET avatar_face_id = ?
-                    WHERE id = ? AND (avatar_face_id IS NULL OR avatar_face_id = 0)
-                """, (face_id, best_person_id))
-
-                # If person is named (not 'Unnamed Person...'), auto-tag the file as speaker
-                p_name = known_people[best_person_id]["name"]
-                if not p_name.startswith("Unnamed Person"):
+                if best_person_id is not None:
+                    # If person doesn't have an avatar yet, set this face as avatar
                     cursor.execute("""
-                        INSERT OR IGNORE INTO file_tags (file_id, tag, category)
-                        VALUES (?, ?, 'speaker')
-                    """, (file_id, p_name))
+                        UPDATE people SET avatar_face_id = ?
+                        WHERE id = ? AND (avatar_face_id IS NULL OR avatar_face_id = 0)
+                    """, (face_id, best_person_id))
+
+                    # If person is named (not 'Unnamed Person...'), auto-tag the file as speaker
+                    p_name = known_people[best_person_id]["name"]
+                    if not p_name.startswith("Unnamed Person"):
+                        cursor.execute("""
+                            INSERT OR IGNORE INTO file_tags (file_id, tag, category)
+                            VALUES (?, ?, 'speaker')
+                        """, (file_id, p_name))
 
                 faces_stored += 1
 
@@ -1539,15 +1543,16 @@ class FaceEngine:
             """, (ref_file_id, new_person_id, bx, by, bw, bh, conf, feat_bytes))
             new_face_id = cursor.lastrowid
 
-            crop_filename = f"{new_face_id}.jpg"
-            crop_path = FACES_DIR / crop_filename
+            crop_path = shard_path(src.config.FACES_DIR, new_face_id, ".webp")
             ch, cw = crop.shape[:2]
-            if max(cw, ch) > 240:
-                sc = 240.0 / max(cw, ch)
-                crop_resized = cv2.resize(crop, (int(cw * sc), int(ch * sc)), interpolation=cv2.INTER_AREA)
+            if max(cw, ch) > 112:
+                sc = 112.0 / max(cw, ch)
+                crop_resized = cv2.resize(crop, (max(1, int(cw * sc)), max(1, int(ch * sc))), interpolation=cv2.INTER_AREA)
             else:
                 crop_resized = crop
-            cv2.imwrite(str(crop_path), crop_resized, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            crop_path.parent.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(crop_path), crop_resized, [int(cv2.IMWRITE_WEBP_QUALITY), 80])
+            crop_filename = f"{new_face_id}.webp"
 
             cursor.execute("UPDATE face_detections SET thumbnail_path = ? WHERE id = ?", (crop_filename, new_face_id))
             cursor.execute("UPDATE people SET avatar_face_id = ? WHERE id = ?", (new_face_id, new_person_id))

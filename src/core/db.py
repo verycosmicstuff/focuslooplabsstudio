@@ -89,7 +89,6 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_files_source_rel ON files(source_id, rel_path);
     CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
     CREATE INDEX IF NOT EXISTS idx_files_hash_size ON files(fast_hash, size_bytes);
-    CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_norm);
 
     CREATE TABLE IF NOT EXISTS media_meta (
         file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,

@@ -4,9 +4,8 @@ import json
 import subprocess
 from pathlib import Path
 from typing import Optional, Dict, Any
-from datetime import datetime
 from PIL import Image, ExifTags
-from src.config import FFMPEG_PATH, FFPROBE_PATH, THUMBNAILS_DIR, RAW_EXTS, VIDEO_EXTS
+from src.config import FFMPEG_PATH, FFPROBE_PATH, THUMBNAILS_DIR, RAW_EXTS, VIDEO_EXTS, resolve_cache_path
 
 def extract_image_meta(file_path: str) -> Dict[str, Any]:
     meta = {
@@ -160,11 +159,12 @@ def extract_video_meta(file_path: str) -> Dict[str, Any]:
     return meta
 
 def generate_thumbnail(file_path: str, file_id: int) -> Optional[str]:
-    """Generates an optimized thumbnail JPEG and saves in THUMBNAILS_DIR."""
-    thumb_path = THUMBNAILS_DIR / f"{file_id}.jpg"
-    if thumb_path.exists():
+    """Generates an optimized thumbnail JPEG and saves in sharded THUMBNAILS_DIR."""
+    thumb_path = resolve_cache_path(THUMBNAILS_DIR, file_id, ".jpg")
+    if thumb_path.is_file():
         return str(thumb_path)
 
+    thumb_path.parent.mkdir(parents=True, exist_ok=True)
     ext = Path(file_path).suffix.lower()
 
     # 1. RAW formats (Fuji .RAF, Sony .ARW, Canon .CR3, etc.)

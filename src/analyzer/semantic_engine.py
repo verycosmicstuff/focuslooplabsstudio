@@ -37,7 +37,8 @@ except Exception:
     pass
 
 from src.config import (
-    BASE_DIR, DATA_DIR, THUMBNAILS_DIR, MODELS_DIR, PHOTO_EXTS, VIDEO_EXTS, RAW_EXTS
+    BASE_DIR, DATA_DIR, THUMBNAILS_DIR, MODELS_DIR, PHOTO_EXTS, VIDEO_EXTS, RAW_EXTS,
+    resolve_cache_path
 )
 from src.core.db import get_db, db_transaction
 from src.core.logger import get_logger
@@ -249,8 +250,8 @@ class EmbeddingGemma2Engine:
 
         # Check pre-cached thumbnail on SSD (43k+ existing thumbnails)
         if file_id is not None:
-            thumb_path = THUMBNAILS_DIR / f"{file_id}.jpg"
-            if thumb_path.exists():
+            thumb_path = resolve_cache_path(THUMBNAILS_DIR, file_id, ".jpg")
+            if thumb_path.is_file():
                 try:
                     with Image.open(thumb_path) as t_img:
                         img = t_img.convert("RGB")
@@ -354,8 +355,8 @@ class EmbeddingGemma2Engine:
         keyframes: List[Tuple[float, Image.Image]] = []
 
         if file_id is not None:
-            thumb_path = THUMBNAILS_DIR / f"{file_id}.jpg"
-            if thumb_path.exists():
+            thumb_path = resolve_cache_path(THUMBNAILS_DIR, file_id, ".jpg")
+            if thumb_path.is_file():
                 try:
                     with Image.open(thumb_path) as t_img:
                         keyframes.append((0.0, t_img.convert("RGB")))
@@ -961,10 +962,10 @@ class EmbeddingGemma2Engine:
                     m_type = (c["media_type"] or "").lower()
                     f_ext = (c["ext"] or "").lower()
                     abs_p = Path(c["abs_path"])
-                    thumb_p = THUMBNAILS_DIR / f"{fid}.jpg"
+                    thumb_p = resolve_cache_path(THUMBNAILS_DIR, fid, ".jpg")
 
                     if m_type in ("photo", "raw") or f_ext in (PHOTO_EXTS | RAW_EXTS):
-                        if thumb_p.exists():
+                        if thumb_p.is_file():
                             batch_items.append((thumb_p, fid, "vision_frame", 0.0))
                         elif abs_p.exists():
                             batch_items.append((abs_p, fid, "vision_frame", 0.0))

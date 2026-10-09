@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import json
 import hashlib
 import subprocess
@@ -9,15 +10,18 @@ from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Request, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import psutil
 from PIL import Image
+import asyncio
 
+import src.config
 from src.config import (
     BASE_DIR, DATA_DIR, THUMBNAILS_DIR, FACES_DIR, PERFORMANCE_MODES, DEFAULT_PORT, DEFAULT_HOST,
-    RAW_EXTS, PHOTO_EXTS, VIDEO_EXTS, ALL_MEDIA_EXTS
+    RAW_EXTS, PHOTO_EXTS, VIDEO_EXTS, ALL_MEDIA_EXTS, shard_path, resolve_cache_path
 )
+from src.core.jobs import job_manager
 from src.core.db import get_db, init_db, db_transaction
 from src.core.models import (
     SourceCreate, SourceExclusionsUpdate, SourceUpdate, CullingAction, TranscodeRequest,
@@ -528,15 +532,35 @@ def trigger_scan(source_id: int, background_tasks: BackgroundTasks):
 
     def run_indexer():
         indexer = None
+        job_id = f"scan_{source_id}"
         try:
             scan_progress[source_id] = {"status": "scanning", "scanned": 0, "size": 0}
+            job_manager.register(
+                job_id=job_id,
+                kind="scan",
+                message=f"Scanning source {source_id}",
+                pause_cb=lambda: active_indexers[source_id].pause() if source_id in active_indexers else None,
+                resume_cb=lambda: active_indexers[source_id].resume() if source_id in active_indexers else None,
+                cancel_cb=lambda: active_indexers[source_id].stop() if source_id in active_indexers else None,
+                meta={"source_id": source_id, "path": row["path"]}
+            )
+
             def on_prog(p):
                 scan_progress[source_id] = p
-            
+                job_manager.update(
+                    job_id=job_id,
+                    message=f"Scanning: {p.get('current_file', '')}",
+                    current_item=p.get("current_file", ""),
+                    processed_items=p.get("scanned_count", 0),
+                    status=p.get("status", "scanning"),
+                    meta={"total_size": p.get("total_size", 0), "elapsed_sec": p.get("elapsed_sec", 0)}
+                )
+
             indexer = SourceIndexer(source_id, row["path"], progress_cb=on_prog)
             active_indexers[source_id] = indexer
             indexer.scan()
             scan_progress[source_id] = {"status": "idle", "scanned": indexer.scanned_count}
+            job_manager.finish(job_id, status="completed", message=f"Indexed {indexer.scanned_count} files")
             logger.info(f"Source {source_id} scan completed: {indexer.scanned_count} files indexed.")
 
             # Run blur analysis in background without blocking scan completion
@@ -549,6 +573,7 @@ def trigger_scan(source_id: int, background_tasks: BackgroundTasks):
         except Exception as e:
             logger.error(f"Error during scan of source {source_id}: {e}", exc_info=True)
             scan_progress[source_id] = {"status": "error", "error": str(e)}
+            job_manager.finish(job_id, status="failed", message="Scan failed", error=str(e))
         finally:
             active_indexers.pop(source_id, None)
 
@@ -563,6 +588,7 @@ def pause_scan(source_id: int):
     indexer.pause()
     if source_id in scan_progress:
         scan_progress[source_id]["status"] = "paused"
+    job_manager.update(f"scan_{source_id}", status="paused", message="Paused")
     logger.info(f"Source {source_id} scan paused.")
     return {"message": "Scan paused", "source_id": source_id, "status": "paused"}
 
@@ -574,6 +600,7 @@ def resume_scan(source_id: int):
     indexer.resume()
     if source_id in scan_progress:
         scan_progress[source_id]["status"] = "scanning"
+    job_manager.update(f"scan_{source_id}", status="running", message="Resumed")
     logger.info(f"Source {source_id} scan resumed.")
     return {"message": "Scan resumed", "source_id": source_id, "status": "scanning"}
 
@@ -584,6 +611,7 @@ def cancel_scan(source_id: int):
         raise HTTPException(status_code=400, detail="No active scan to cancel for this source")
     indexer.stop()
     scan_progress[source_id] = {"status": "idle", "scanned": indexer.scanned_count}
+    job_manager.finish(f"scan_{source_id}", status="canceled", message="Scan canceled by user")
     logger.info(f"Source {source_id} scan cancelled.")
     return {"message": "Scan cancelled", "source_id": source_id, "status": "cancelled"}
 
@@ -1076,9 +1104,10 @@ THUMB_CACHE_HEADERS = {
 @app.get("/api/thumbnails/{file_id}")
 def get_thumbnail(file_id: int):
     # Ultra-fast path: return cached thumbnail directly from disk without SQLite lock
-    cached_thumb = THUMBNAILS_DIR / f"{file_id}.jpg"
+    cached_thumb = resolve_cache_path(src.config.THUMBNAILS_DIR, file_id, ".jpg")
     if cached_thumb.is_file():
-        return FileResponse(str(cached_thumb), media_type="image/jpeg", headers=THUMB_CACHE_HEADERS)
+        media_type = "image/webp" if cached_thumb.suffix.lower() == ".webp" else "image/jpeg"
+        return FileResponse(str(cached_thumb), media_type=media_type, headers=THUMB_CACHE_HEADERS)
 
     conn = get_db()
     cursor = conn.cursor()
@@ -1089,7 +1118,8 @@ def get_thumbnail(file_id: int):
 
     thumb = generate_thumbnail(row["abs_path"], file_id)
     if thumb and os.path.isfile(thumb):
-        return FileResponse(thumb, media_type="image/jpeg", headers=THUMB_CACHE_HEADERS)
+        mtype = "image/webp" if Path(thumb).suffix.lower() == ".webp" else "image/jpeg"
+        return FileResponse(thumb, media_type=mtype, headers=THUMB_CACHE_HEADERS)
     
     # Fallback to direct file if standard image
     ext = Path(row["abs_path"]).suffix.lower()
@@ -1180,6 +1210,154 @@ def get_preview_by_path(path: str, max_dim: int = 1600):
                 img.close()
             except Exception:
                 pass
+
+@app.get("/api/cache/stats")
+def api_get_cache_stats():
+    """Returns size and file count of thumbnail and face crop caches."""
+    def get_dir_stats(d: Path):
+        total_size = 0
+        total_count = 0
+        if d.is_dir():
+            for root, _, files in os.walk(d):
+                for f in files:
+                    fp = os.path.join(root, f)
+                    try:
+                        total_size += os.path.getsize(fp)
+                        total_count += 1
+                    except OSError:
+                        pass
+        return total_size, total_count
+
+    thumb_bytes, thumb_count = get_dir_stats(src.config.THUMBNAILS_DIR)
+    face_bytes, face_count = get_dir_stats(src.config.FACES_DIR)
+    total_bytes = thumb_bytes + face_bytes
+    return {
+        "thumbnails_bytes": thumb_bytes,
+        "thumbnails_count": thumb_count,
+        "faces_bytes": face_bytes,
+        "faces_count": face_count,
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 2),
+        "total_gb": round(total_bytes / (1024 * 1024 * 1024), 2)
+    }
+
+@app.post("/api/cache/cleanup")
+def api_cleanup_cache(older_than_days: int = 60, remove_orphans: bool = True):
+    """
+    Cleans up orphaned thumbnails (whose file_id has status deleted/reclaimed or no longer exists),
+    and temporary preview files older than older_than_days.
+    """
+    now = time.time()
+    cutoff_sec = older_than_days * 86400
+    freed_bytes = 0
+    removed_count = 0
+
+    active_file_ids = set()
+    if remove_orphans:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT id FROM files WHERE status = 'active'")
+        active_file_ids = {r[0] for r in cur.fetchall()}
+
+    for root, _, files in os.walk(src.config.THUMBNAILS_DIR):
+        for f in files:
+            fp = Path(root) / f
+            try:
+                st = fp.stat()
+                should_remove = False
+
+                if (f.startswith("thumb_path_") or f.startswith("prev_path_")) and (now - st.st_mtime > cutoff_sec):
+                    should_remove = True
+                elif remove_orphans and f.endswith((".jpg", ".webp")):
+                    stem = fp.stem
+                    if stem.isdigit():
+                        fid = int(stem)
+                        if fid not in active_file_ids:
+                            should_remove = True
+
+                if should_remove:
+                    f_size = st.st_size
+                    fp.unlink()
+                    freed_bytes += f_size
+                    removed_count += 1
+            except OSError:
+                pass
+
+    return {
+        "removed_files": removed_count,
+        "freed_bytes": freed_bytes,
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2)
+    }
+
+# ----------------- UNIFIED JOBS & SSE STREAMING -----------------
+
+@app.get("/api/jobs")
+def api_list_jobs(kind: Optional[str] = None, active_only: bool = False):
+    """Returns a list of all background jobs tracked by the unified JobManager."""
+    return {"jobs": job_manager.list_jobs(kind=kind, active_only=active_only)}
+
+@app.get("/api/jobs/{job_id}")
+def api_get_job(job_id: str):
+    """Returns detailed status and metadata for a specific job."""
+    job = job_manager.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job.to_dict()
+
+@app.post("/api/jobs/{job_id}/pause")
+def api_pause_job_unified(job_id: str):
+    """Pauses a running background job."""
+    success = job_manager.pause(job_id)
+    if not success:
+        raise HTTPException(status_code=400, detail="Job could not be paused or is not running")
+    return {"success": True, "job_id": job_id, "action": "pause"}
+
+@app.post("/api/jobs/{job_id}/resume")
+def api_resume_job_unified(job_id: str):
+    """Resumes a paused background job."""
+    success = job_manager.resume(job_id)
+    if not success:
+        raise HTTPException(status_code=400, detail="Job could not be resumed or is not paused")
+    return {"success": True, "job_id": job_id, "action": "resume"}
+
+@app.post("/api/jobs/{job_id}/cancel")
+def api_cancel_job_unified(job_id: str):
+    """Cancels a running or paused background job."""
+    success = job_manager.cancel(job_id)
+    if not success:
+        raise HTTPException(status_code=400, detail="Job could not be canceled or is already terminated")
+    return {"success": True, "job_id": job_id, "action": "cancel"}
+
+@app.get("/api/events")
+async def api_sse_events(request: Request, once: bool = False):
+    """
+    Server-Sent Events (SSE) live progress stream.
+    Streams JobManager state updates to the frontend to eliminate polling timers.
+    If once=True, yields initial snapshot and exits (ideal for automated testing & health inspection).
+    """
+    async def event_generator():
+        last_snap_json = None
+        while True:
+            if await request.is_disconnected():
+                break
+            snap = job_manager.snapshot()
+            snap_json = json.dumps(snap)
+            if snap_json != last_snap_json:
+                yield f"data: {snap_json}\n\n"
+                last_snap_json = snap_json
+            if once:
+                break
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no"
+        }
+    )
 
 # ----------------- FILE SYSTEM REVEAL / OPEN -----------------
 
@@ -2156,10 +2334,13 @@ def api_recluster_faces(payload: Optional[Dict[str, float]] = None):
 
 @app.get("/api/faces/thumbnail/{face_id}")
 def api_get_face_thumbnail(face_id: int):
-    thumb_path = FACES_DIR / f"{face_id}.jpg"
-    if not thumb_path.exists():
+    thumb_path = resolve_cache_path(src.config.FACES_DIR, face_id, ".webp")
+    if not thumb_path.is_file():
+        thumb_path = resolve_cache_path(src.config.FACES_DIR, face_id, ".jpg")
+    if not thumb_path.is_file():
         raise HTTPException(status_code=404, detail="Face thumbnail not found")
-    return FileResponse(str(thumb_path), media_type="image/jpeg")
+    media_type = "image/webp" if thumb_path.suffix.lower() == ".webp" else "image/jpeg"
+    return FileResponse(str(thumb_path), media_type=media_type, headers=THUMB_CACHE_HEADERS)
 
 # ----------------- SEMANTIC AI ENGINE (EMBEDDING GEMMA 2) -----------------
 
