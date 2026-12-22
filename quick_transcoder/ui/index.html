@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Quick Transcode</title>
+  <link rel="stylesheet" href="/ui/app.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-glyph" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+            <path d="M5 7l4.5 5L5 17" stroke="#06b6d4" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M11.5 6.5l7.5 5.5-7.5 5.5V6.5z" fill="#10b981"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title-row">
+            <span class="brand-title">Quick Transcode</span>
+            <span class="brand-tag">STANDALONE H.265</span>
+          </div>
+          <div class="brand-sub">Hardware NVENC compression with 5-point safety verification</div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="lifetime-pill" title="Cumulative space reclaimed by Quick Transcode">
+          <span class="dot-emerald"></span>
+          <span>Lifetime Saved:</span>
+          <strong id="lifetimeSavedText">0 MB</strong>
+        </div>
+        <button id="btnShellModal" class="icon-btn" title="Windows Right-Click Menu & Safety Settings">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.78 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+          <span id="shellBadgeDot" class="shell-dot off"></span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Control Bar -->
+    <section class="controls-bar">
+      <div class="control-group control-preset">
+        <label for="presetSelect">Preset</label>
+        <select id="presetSelect" class="select-input"></select>
+      </div>
+
+      <div class="control-group">
+        <label>Speed Mode</label>
+        <div class="segmented" id="perfSegmented">
+          <button type="button" data-perf="stealth">Stealth</button>
+          <button type="button" data-perf="balanced" class="active">Balanced</button>
+          <button type="button" data-perf="turbo">Turbo</button>
+        </div>
+      </div>
+
+      <div class="control-group control-output">
+        <label>Output Destination</label>
+        <div class="output-row">
+          <select id="outputModeSelect" class="select-input compact">
+            <option value="same_folder">Same Folder (_H265.mp4)</option>
+            <option value="custom_folder">Custom Folder...</option>
+          </select>
+          <button type="button" id="btnPickOutputDir" class="btn-subtle hidden" title="Choose output folder">Browse</button>
+        </div>
+        <div id="customOutputHint" class="output-hint hidden"></div>
+      </div>
+
+      <div class="control-group control-trash">
+        <label for="trashModeSelect">Original Cleanup</label>
+        <select id="trashModeSelect" class="select-input" title="Choose when verified originals (>=3% savings) move to the Windows Recycle Bin">
+          <option value="keep">Keep Originals</option>
+          <option value="after_queue">Recycle After Queue</option>
+          <option value="per_file">Recycle After Each</option>
+        </select>
+      </div>
+    </section>
+
+    <!-- Batch Summary & Actions -->
+    <section class="batch-bar">
+      <div class="batch-metrics">
+        <div class="metric">
+          <span class="metric-label">Videos</span>
+          <strong id="metricCount">0</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Original Size</span>
+          <strong id="metricOrigSize">0 MB</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label" id="metricSavedLabel">Est. Savings</span>
+          <strong id="metricSavedSize" class="text-emerald">0 MB</strong>
+        </div>
+        <div class="overall-progress-wrap">
+          <div class="overall-progress-top">
+            <span id="overallStatusText">Idle</span>
+            <span id="overallPctText">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="overallProgressFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="batch-actions">
+        <button type="button" id="btnAddFiles" class="btn btn-secondary">+ Videos</button>
+        <button type="button" id="btnAddFolder" class="btn btn-secondary">+ Folder</button>
+        <button type="button" id="btnClearDone" class="btn btn-ghost" disabled>Clear Done</button>
+        <button type="button" id="btnClearAll" class="btn btn-ghost" disabled>Clear All</button>
+        <button type="button" id="btnTrashCompleted" class="btn btn-amber hidden" title="Move verified originals of completed videos to the Windows Recycle Bin">Recycle Originals</button>
+        <button type="button" id="btnPauseResume" class="btn btn-amber hidden">Pause</button>
+        <button type="button" id="btnStart" class="btn btn-primary" disabled>Start Transcode</button>
+      </div>
+    </section>
+
+    <!-- Warning Banner when Recycle Bin Originals is active -->
+    <div id="trashWarningBanner" class="warning-banner hidden">
+      <span id="trashWarningText">Safety Active: Verified originals (&gt;= 3% savings &amp; matching duration) will move to the Windows Recycle Bin. Bloated or failed encodes keep originals untouched.</span>
+    </div>
+
+    <!-- FFmpeg missing alert -->
+    <div id="ffmpegMissingBanner" class="error-banner hidden">
+      <span>FFmpeg was not detected on this system. Install FFmpeg or place ffmpeg.exe and ffprobe.exe inside quick_transcoder/bin/.</span>
+    </div>
+
+    <!-- Queue List -->
+    <main class="queue-container" id="queueContainer">
+      <div id="emptyState" class="empty-state">
+        <div class="empty-icon">
+          <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="2" y="5" width="15" height="14" rx="2.5"/>
+            <path d="M17 9l5-3v12l-5-3V9z"/>
+          </svg>
+        </div>
+        <h3>Drop or Add Videos to Transcode</h3>
+        <p>Right-click any selection of videos in Windows File Explorer and pick <strong>Quick Transcode</strong>, or click <strong>+ Videos</strong> above.</p>
+        <div class="empty-actions">
+          <button type="button" id="btnEmptyAddFiles" class="btn btn-primary">Select Videos</button>
+          <button type="button" id="btnEmptyOpenShell" class="btn btn-secondary">Setup Right-Click Menu</button>
+        </div>
+      </div>
+
+      <div id="queueList" class="queue-list"></div>
+    </main>
+  </div>
+
+  <!-- Settings & Shell Integration Modal -->
+  <div id="shellModalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3>Windows Right-Click Integration &amp; Safety</h3>
+          <p>Per-user Explorer menu setup (no administrator prompt required)</p>
+        </div>
+        <button type="button" id="btnCloseShellModal" class="icon-btn" aria-label="Close">X</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="status-box">
+          <div class="status-row">
+            <span>Context Menu Status</span>
+            <span id="modalShellStatusBadge" class="badge badge-muted">Checking...</span>
+          </div>
+          <div class="status-meta" id="modalShellMeta"></div>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="chkSendTo" checked />
+          <span>Also add <strong>Quick Transcode</strong> to Windows <strong>Send to</strong> menu (fast single-click access on Windows 11)</span>
+        </label>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="chkStartMenu" checked />
+          <span>Also create a <strong>Start Menu</strong> shortcut (<strong>Quick Transcode</strong>)</span>
+        </label>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="chkRaiseExplorerLimit" checked />
+          <span>Raise Windows Explorer multi-select context menu limit (15 -&gt; 100 files)</span>
+        </label>
+
+        <div class="modal-btn-row">
+          <button type="button" id="btnInstallShell" class="btn btn-primary">Install / Repair Integration</button>
+          <button type="button" id="btnUninstallShell" class="btn btn-danger-outline">Remove Menu</button>
+        </div>
+
+        <div class="tip-box">
+          <strong>Windows 11 Tip:</strong> Select up to 100 video files (or any folder for unlimited videos) in File Explorer, hold <code>Shift + Right-Click</code> (or click <em>Show more options</em>) -&gt; <strong>Quick Transcode</strong>.
+        </div>
+
+        <hr class="modal-divider" />
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="chkRememberTrashInstant" />
+          <span>Apply your <strong>Original Cleanup</strong> Recycle Bin mode when launching <strong>Instant Presets</strong> directly from File Explorer (off by default for safety)</span>
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <script src="/ui/app.js"></script>
+</body>
+</html>
